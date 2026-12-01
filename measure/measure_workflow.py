@@ -169,7 +169,17 @@ class PointResult(GeometricResult):
 
 @dataclass
 class LineResult(GeometricResult):
-    """A line: ax + by + c = 0 with endpoints."""
+    """A line: ax + by + c = 0 with endpoints.
+
+    ``start``/``end`` are the display segment.  A ``FitLine`` inflates them by 10%
+    of the sample span at each end so the drawn line does not stop on the
+    outermost probe; that inflation must never leak into a comparison of segment
+    lengths or into a datum choice.  ``measured_*`` therefore records the real
+    support (the sample extremes), and ``segment_endpoints()`` is the single place
+    that decides which pair to use.  The measured fields stay ``None`` when the
+    display endpoints already are the measured extent (``TwoPointsLine``), which
+    keeps older results and other line sources working unchanged.
+    """
 
     type: str = "line"
     a: float = 0.0
@@ -179,6 +189,10 @@ class LineResult(GeometricResult):
     start_col: float = 0.0
     end_row: float = 0.0
     end_col: float = 0.0
+    measured_start_row: Optional[float] = None
+    measured_start_col: Optional[float] = None
+    measured_end_row: Optional[float] = None
+    measured_end_col: Optional[float] = None
 
     @property
     def angle_rad(self) -> float:
@@ -204,6 +218,25 @@ class LineResult(GeometricResult):
         dr = self.end_row - self.start_row
         dc = self.end_col - self.start_col
         return np.sqrt(dr**2 + dc**2)
+
+    def segment_endpoints(self) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+        """Return the measured ``(start_xy, end_xy)`` pair of this segment.
+
+        Use this whenever the segment's real support matters — comparing two
+        lengths to pick a datum, reporting ``reference_length``, or computing how
+        far the endpoints of one segment spread along another.  The display
+        endpoints would inflate those quantities for a ``FitLine``.
+
+        Returns:
+            ``((start_x, start_y), (end_x, end_y))``, falling back to the display
+            endpoints when no measured extent was recorded.
+        """
+        if self.measured_start_row is None or self.measured_end_row is None:
+            return ((self.start_col, self.start_row), (self.end_col, self.end_row))
+        return (
+            (float(self.measured_start_col), float(self.measured_start_row)),
+            (float(self.measured_end_col), float(self.measured_end_row)),
+        )
 
 
 @dataclass
@@ -1367,6 +1400,10 @@ class FitLineObject(MeasureObject):
                 start_col=raw["start"][1],
                 end_row=raw["end"][0],
                 end_col=raw["end"][1],
+                measured_start_row=raw["measured_start"][0],
+                measured_start_col=raw["measured_start"][1],
+                measured_end_row=raw["measured_end"][0],
+                measured_end_col=raw["measured_end"][1],
                 valid=True,
                 meta={
                     "num_points": raw["num_points"],
@@ -1953,15 +1990,17 @@ class TwoLinesDistanceObject(MeasureObject):
     def _as_segment(line: GeometricResult):
         """Convert a Line result into a validated segment observation.
 
+        The measured extent is preferred over the display endpoints: a datum
+        picked by length (and the reported ``reference_length``) must describe
+        the support the probes actually covered, not the 10% display overhang a
+        ``FitLine`` draws.
+
         Raises:
             ComputationContractError: When the result's endpoints contradict its
                 coefficients, or the coefficients are degenerate.
         """
-        return LineValue(
-            (line.a, line.b, line.c),
-            start=(line.start_col, line.start_row),
-            end=(line.end_col, line.end_row),
-        )
+        start, end = line.segment_endpoints()
+        return LineValue((line.a, line.b, line.c), start=start, end=end)
 
     def measure(self, image: np.ndarray) -> GeometricResult:
         line_a = self.get_input_result(0)

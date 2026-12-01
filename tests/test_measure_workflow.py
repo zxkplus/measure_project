@@ -419,6 +419,31 @@ class TestFitLineObject:
         assert result.valid
 
     @staticmethod
+    def test_measured_extent_excludes_the_display_overhang():
+        """The drawn segment is 20% longer than the support the probes covered."""
+        img = create_line_image(slope=0.0, intercept=200)
+        obj = FitLineObject("line", start=(195, 50), end=(205, 350),
+                            measure_length1=10, measure_length2=20,
+                            num_measures=10, transition="positive")
+        result = obj.measure(img)
+
+        assert result.valid
+        assert result.measured_start_row is not None
+        display = np.hypot(result.end_row - result.start_row,
+                           result.end_col - result.start_col)
+        measured = np.hypot(result.measured_end_row - result.measured_start_row,
+                            result.measured_end_col - result.measured_start_col)
+
+        # The probes span the 300 px teach line; the drawn segment adds 10% at
+        # each end, and only the measured pair describes the real support.
+        assert measured == pytest.approx(300.0, abs=2.0)
+        assert display == pytest.approx(1.2 * measured, abs=1e-6)
+        assert result.segment_endpoints() == (
+            (result.measured_start_col, result.measured_start_row),
+            (result.measured_end_col, result.measured_end_row),
+        )
+
+    @staticmethod
     def test_calibration_shifts_line():
         """Calibrated line should shift endpoints."""
         obj = FitLineObject("line", start=(100, 50), end=(100, 350),

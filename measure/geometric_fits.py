@@ -88,8 +88,10 @@ def _line_solution(data: np.ndarray) -> Dict[str, Any]:
         data: Finite ``(N, 2)`` points with at least two distinct positions.
 
     Returns:
-        Coefficients (canonical sign), direction, extended endpoints and
-        signed residuals computed with the canonical coefficients.
+        Coefficients (canonical sign), direction, display endpoints (extended by
+        10% of the sample span at each end), the raw sample extremes
+        (``raw_start`` / ``raw_end``) and signed residuals computed with the
+        canonical coefficients.
 
     Raises:
         ValueError: ``coincident_points`` when the samples collapse.
@@ -104,10 +106,15 @@ def _line_solution(data: np.ndarray) -> Dict[str, Any]:
         float(normal[0]), float(normal[1]), float(-np.dot(normal, center)))
     direction = np.array([-b, a])
     projection = centered @ direction
-    extent = float(np.ptp(projection)) * 0.1
-    low, high = float(projection.min()) - extent, float(projection.max()) + extent
-    start = center + low * direction
-    end = center + high * direction
+    low, high = float(projection.min()), float(projection.max())
+    # The 10% overhang is a display convention so the drawn line does not stop
+    # exactly on the outermost probe.  The measured extent is kept separately:
+    # a segment's real support is what the probes actually covered, and a
+    # consumer that compares segment lengths (TwoLinesDistance picks its datum
+    # by length) must not see the display inflation.
+    extent = (high - low) * 0.1
+    start = center + (low - extent) * direction
+    end = center + (high + extent) * direction
     residuals = data @ np.array([a, b]) + c
     return {
         'coefficients': (a, b, c),
@@ -115,6 +122,8 @@ def _line_solution(data: np.ndarray) -> Dict[str, Any]:
         'direction': direction,
         'start': start,
         'end': end,
+        'raw_start': center + low * direction,
+        'raw_end': center + high * direction,
         'residuals': residuals,
         'mean_error': float(np.abs(residuals).mean()),
         'max_error': float(np.abs(residuals).max()),
@@ -172,18 +181,23 @@ def fit_line_points(points: Sequence[Sequence[float]]) -> Dict[str, Any]:
         points: Image (x, y) points, with at least two distinct positions.
 
     Returns:
-        Normalized coefficients, row/column legacy endpoints and residual metrics.
+        Normalized coefficients, row/column legacy endpoints (``start`` / ``end``,
+        extended by 10% for display), the raw sample extremes as
+        ``measured_start`` / ``measured_end`` and residual metrics.
     """
     data = _points(points, 2)
     fit = _line_solution(data)
     a, b, c = fit['coefficients']
     center = fit['center']
     start, end = fit['start'], fit['end']
+    raw_start, raw_end = fit['raw_start'], fit['raw_end']
     return {
         'params': (a, b, c), 'point': tuple(center[::-1]),
         'direction': fit['direction'].tolist(),
         'start': (float(start[1]), float(start[0])),
         'end': (float(end[1]), float(end[0])),
+        'measured_start': (float(raw_start[1]), float(raw_start[0])),
+        'measured_end': (float(raw_end[1]), float(raw_end[0])),
         'angle': float(np.arctan2(fit['direction'][1], fit['direction'][0])),
         'num_points': len(data),
         'mean_error': fit['mean_error'],

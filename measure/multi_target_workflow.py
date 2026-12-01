@@ -1790,17 +1790,21 @@ class MultiTargetWorkflow:
                     shared = None
                     contract_failure = None
                     if (l1 and l2 and l1.valid and l2.valid and
-                            hasattr(l1, "start_row") and hasattr(l2, "start_row")):
+                            hasattr(l1, "segment_endpoints") and
+                            hasattr(l2, "segment_endpoints")):
                         try:
+                            # Measured extent, not the 10% display overhang: the
+                            # datum is chosen by length and the reported lengths
+                            # must describe the support the probes covered.
+                            start1, end1 = l1.segment_endpoints()
+                            start2, end2 = l2.segment_endpoints()
                             shared = segment_distance(
-                                observed(_ENGINE_SPACE, LineValue(
-                                    (l1.a, l1.b, l1.c),
-                                    start=(l1.start_col, l1.start_row),
-                                    end=(l1.end_col, l1.end_row))),
-                                observed(_ENGINE_SPACE, LineValue(
-                                    (l2.a, l2.b, l2.c),
-                                    start=(l2.start_col, l2.start_row),
-                                    end=(l2.end_col, l2.end_row))))
+                                observed(_ENGINE_SPACE,
+                                         LineValue((l1.a, l1.b, l1.c),
+                                                   start=start1, end=end1)),
+                                observed(_ENGINE_SPACE,
+                                         LineValue((l2.a, l2.b, l2.c),
+                                                   start=start2, end=end2)))
                         except ComputationContractError as error:
                             contract_failure = error.code
                     meta = dict(shared.diagnostics) if shared is not None else {}
