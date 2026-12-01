@@ -880,7 +880,7 @@ class MeasureApp:
         return {
             "preprocessor_type": self.tool_panel._preproc_var.get(),
             "match_score_threshold": self.tool_panel._score_var.get(),
-            "angle_range_deg": self._parse_angle_range(),
+            "angle_range_deg": float(self.tool_panel.angle_range_half()),
             "angle_step_deg": self.tool_panel._angle_step_var.get(),
             "max_matches": self.tool_panel._max_matches_var.get(),
             "overlap": self.tool_panel._overlap_var.get(),
@@ -909,11 +909,6 @@ class MeasureApp:
                 for r, c in self._ref_canvas.get_control_points()
             ]
         return state
-
-    def _parse_angle_range(self) -> float:
-        """Parse angle range half-value from the tool panel combo string."""
-        angle_str = self.tool_panel._angle_var.get()
-        return float(angle_str.replace("±", "").replace("°", ""))
 
     # ------------------------------------------------------------------
     # State setters (for project deserialization)
@@ -1450,10 +1445,9 @@ class MeasureApp:
         if self._reference_image is None:
             return
 
-        # Parse angle range
-        angle_str = self.tool_panel._angle_var.get()
-        angle_val = float(angle_str.replace("±", "").replace("°", ""))
-        angle_range = (-angle_val, angle_val)
+        # The widget owns the integer range; read it, never re-parse text here.
+        angle_val = float(self.tool_panel.angle_range_half())
+        angle_range = self._symmetric_angle_range(angle_val)
 
         # Create/update workflow
         if self._workflow is None:
@@ -1743,9 +1737,8 @@ class MeasureApp:
         self._workflow.match_score_threshold = self.tool_panel._score_var.get()
         self._workflow.max_matches = self.tool_panel._max_matches_var.get()
         self._workflow.overlap = self.tool_panel._overlap_var.get()
-        angle_str = self.tool_panel._angle_var.get()
-        angle_val = float(angle_str.replace("±", "").replace("°", ""))
-        self._workflow.angle_range = (-angle_val, angle_val)
+        angle_val = float(self.tool_panel.angle_range_half())
+        self._workflow.angle_range = self._symmetric_angle_range(angle_val)
         point = self._current_template_point()
         if point is not None:
             decimate, max_size = self.tool_panel.pyramid_config()
@@ -1893,10 +1886,22 @@ class MeasureApp:
         if self._workflow:
             self._workflow.match_score_threshold = value
 
-    def _on_angle_range_changed(self, value: str):
+    @staticmethod
+    def _symmetric_angle_range(half: float) -> tuple:
+        """Turn a non-negative half-range into the engine's ``(min, max)`` pair.
+
+        Args:
+            half: Rotation half-range in degrees, as shown by the tool panel.
+
+        Returns:
+            ``(-half, half)``, or ``(0.0, 0.0)`` for a zero range so a "no
+            rotation search" model is not written as ``-0.0``.
+        """
+        return (-half, half) if half else (0.0, 0.0)
+
+    def _on_angle_range_changed(self, value: int):
         if self._workflow:
-            angle_val = float(value.replace("±", "").replace("°", ""))
-            self._workflow.angle_range = (-angle_val, angle_val)
+            self._workflow.angle_range = self._symmetric_angle_range(float(value))
 
     def _on_max_matches_changed(self, value: int):
         if self._workflow:
@@ -2024,9 +2029,9 @@ class MeasureApp:
             return
 
         alignment = MultiPointAlignment()
-        angle_str = self.tool_panel._angle_var.get()
-        angle_val = float(angle_str.replace("±", "").replace("°", ""))
-        alignment.set_parent_search_angle_range((-angle_val, angle_val))
+        angle_val = float(self.tool_panel.angle_range_half())
+        alignment.set_parent_search_angle_range(
+            self._symmetric_angle_range(angle_val))
 
         for i, (row, col) in enumerate(points):
             alignment.add_control_point(

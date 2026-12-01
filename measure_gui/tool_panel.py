@@ -11,6 +11,7 @@ Contains:
 
 from __future__ import annotations
 
+import math
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Dict, List, Optional
@@ -35,6 +36,12 @@ ALGORITHM_VALUES = ("ncc", "shape")
 #: Refine down to full resolution by default; a positive value trades
 #: accuracy for time by stopping at that pyramid level.
 DEFAULT_VERIFY_LEVEL = 0
+
+#: Default half-range of the alignment rotation search, in degrees. The widget
+#: shows a half-range: 30 means +/-30 deg.
+DEFAULT_ANGLE_RANGE_HALF = 30
+#: A rotation search never asks for more than half a turn.
+MAX_ANGLE_RANGE_HALF = 180
 from measure.template_search import METRIC_VALUES
 from measure.preview import (
     PREPROCESSOR_TYPES,
@@ -131,7 +138,7 @@ class ToolPanel(ttk.Frame):
         on_open_preprocessor_preview: () -> None
         on_preprocessor_apply: (config: dict) -> None
         on_score_threshold_changed: (value: float) -> None
-        on_angle_range_changed: (value: str) -> None  # '±30', '±45', '±90'
+        on_angle_range_changed: (value: int) -> None  # half-range, 0..180
         on_max_matches_changed: (value: int) -> None
         on_pyramid_changed: (decimate: int, max_template_size: int) -> None
         on_metric_changed: (metric: str) -> None
@@ -344,18 +351,25 @@ class ToolPanel(ttk.Frame):
         score_label = ttk.Label(self._template_form, textvariable=self._score_var)
         score_label.pack(anchor=tk.E, **pad)
 
-        # Angle range
-        ttk.Label(self._template_form, text="角度搜索范围").pack(anchor=tk.W, **pad)
-        self._angle_var = tk.StringVar(value="±30°")
-        angle_combo = ttk.Combobox(
-            self._template_form, textvariable=self._angle_var,
-            values=["±15°", "±30°", "±45°", "±60°", "±90°", "±180°"],
-            state="readonly", width=18,
+        # Angle range: an integer text box, not a fixed list.  A dropdown forced
+        # the operator to accept one of six values, and it stored the range as
+        # the string "+/-30 deg", which four call sites then had to re-parse.
+        ttk.Label(self._template_form,
+                  text="角度搜索范围 (±°, 0-180 整数)").pack(anchor=tk.W, **pad)
+        self._angle_var = tk.StringVar(value=str(DEFAULT_ANGLE_RANGE_HALF))
+        self._angle_committed = DEFAULT_ANGLE_RANGE_HALF
+        angle_row = ttk.Frame(self._template_form)
+        angle_row.pack(fill=tk.X, **pad)
+        self._angle_entry = ttk.Entry(
+            angle_row, textvariable=self._angle_var, width=8,
+            validate="key",
+            validatecommand=(self.register(self._validate_angle_text), "%P"),
         )
-        angle_combo.pack(fill=tk.X, **pad)
-        angle_combo.bind("<<ComboboxSelected>>",
-                        lambda e: self._fire(self.on_angle_range_changed,
-                                            self._angle_var.get()))
+        self._angle_entry.pack(side=tk.LEFT)
+        self._angle_entry.bind("<Return>", lambda e: self._commit_angle_range())
+        self._angle_entry.bind("<FocusOut>", lambda e: self._commit_angle_range())
+        ttk.Label(self._template_form, text="0 = 不搜索旋转（定位最快）",
+                  foreground="gray").pack(anchor=tk.W, **pad)
 
         # Angle step
         ttk.Label(self._template_form, text="角度搜索步长").pack(anchor=tk.W, **pad)
@@ -893,6 +907,78 @@ class ToolPanel(ttk.Frame):
         value = str(algorithm or "").strip()
         self._algorithm_var.set(value if value in ALGORITHM_VALUES else DEFAULT_ALGORITHM)
 
+    @staticmethod
+    def normalize_angle_range_half(value, fallback: int = DEFAULT_ANGLE_RANGE_HALF) -> int:
+        """Round one angle half-range to whole degrees and clamp it to 0..180.
+
+        Args:
+            value: Candidate value; a model may carry a float (22.5) or a string.
+            fallback: Returned when ``value`` cannot be read as a number.
+
+        Returns:
+            An integer half-range in ``[0, MAX_ANGLE_RANGE_HALF]``.
+        """
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return int(fallback)
+        if not math.isfinite(number):
+            return int(fallback)
+        number = max(0.0, min(float(MAX_ANGLE_RANGE_HALF), number))
+        # Nearest integer, halves rounded up: 22.5 -> 23.  ``round()`` is
+        # banker's rounding (22.5 -> 22), which surprises an operator.  The
+        # widget only accepts integers, but an API-authored model can carry a
+        # fraction, and truncating would silently shrink the taught range.
+        return int(number + 0.5)
+
+    def _validate_angle_text(self, proposed: str) -> bool:
+        """Accept an empty box or an integer that does not exceed 180.
+
+        Bound as the ``validate="key"`` command, so letters, signs, decimals and
+        an out-of-range third digit never reach the variable -- including
+        pasted text.
+
+        Args:
+            proposed: The value the widget would hold after this edit.
+
+        Returns:
+            True to allow the edit.
+        """
+        text = str(proposed).strip()
+        if text == "":
+            return True
+        if not text.isdigit():
+            return False
+        return int(text) <= MAX_ANGLE_RANGE_HALF
+
+    def _commit_angle_range(self) -> None:
+        """Normalize the box and tell the app about the new half-range.
+
+        An empty or unparsable box reverts to the last committed value instead of
+        silently teaching a zero-degree search.
+        """
+        value = self.normalize_angle_range_half(
+            str(self._angle_var.get()).strip(), self._angle_committed)
+        self._angle_committed = value
+        if str(self._angle_var.get()) != str(value):
+            self._angle_var.set(str(value))
+        self._fire(self.on_angle_range_changed, value)
+
+    def angle_range_half(self) -> int:
+        """Return the rotation half-range currently shown, in whole degrees.
+
+        Reads the widget rather than a cached value so a teach/save that happens
+        before ``<FocusOut>`` cannot pick up a stale range.
+        """
+        return self.normalize_angle_range_half(
+            str(self._angle_var.get()).strip(), self._angle_committed)
+
+    def set_angle_range_half(self, value) -> None:
+        """Restore the widget from a model/project value (no callback)."""
+        committed = self.normalize_angle_range_half(value)
+        self._angle_committed = committed
+        self._angle_var.set(str(committed))
+
     def verify_level(self) -> int:
         """Return how deep the refinement tracks (0 = full resolution)."""
         try:
@@ -1023,7 +1109,7 @@ class ToolPanel(ttk.Frame):
             self._build_preproc_params()
             self._preproc_committed = self._current_preproc_config()
         self._score_var.set(score_threshold)
-        self._angle_var.set(f"±{int(angle_range_half)}°")
+        self.set_angle_range_half(angle_range_half)
         self._max_matches_var.set(max_matches)
         self._overlap_var.set(overlap)
         self._angle_step_var.set(angle_step_deg)

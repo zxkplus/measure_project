@@ -80,7 +80,7 @@ class _RecordingToolPanel:
         self._tool_visibility: dict = {}
         self._preproc_var = _Var("raw")
         self._score_var = _Var(0.5)
-        self._angle_var = _Var("±30°")
+        self._angle_var = _Var("30")
         self._max_matches_var = _Var(0)
         self._overlap_var = _Var(0.3)
         self._angle_step_var = _Var(1.0)
