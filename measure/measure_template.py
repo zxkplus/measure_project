@@ -431,7 +431,7 @@ def _fine_candidate_limit() -> int:
     configured = os.environ.get("MEASURE_TEMPLATE_FINE_CANDIDATES", "").strip()
     if configured.isdigit() and int(configured) > 0:
         return int(configured)
-    return 0
+    return DEFAULT_FINE_CANDIDATES
 
 
 def _prefer_fine_result(coarse_result: Dict[str, Any],
@@ -536,7 +536,7 @@ class TemplatePoint:
                  overlap: float = 0.3,
                  decimate_exponent: int = 0,
                  coarse_template_side: int = 128,
-                 fine_candidates: int = DEFAULT_FINE_CANDIDATES,
+                 fine_candidates: Optional[int] = None,
                  metric: str = "use_polarity",
                  min_verify_level: int = 0,
                  algorithm: str = "ncc",
@@ -601,7 +601,16 @@ class TemplatePoint:
         self.overlap = float(overlap)
         self.decimate_exponent = int(decimate_exponent)
         self.coarse_template_side = int(coarse_template_side)
-        self.fine_candidates = int(fine_candidates)
+        #: How many coarse neighbourhoods the fine stage may refine. ``None``
+        #: means "whatever the deployment configured": the
+        #: ``MEASURE_TEMPLATE_FINE_CANDIDATES`` environment variable when set,
+        #: otherwise the historical cap.  Resolving it here (instead of at the
+        #: default argument) is what makes that documented knob reach the GUI and
+        #: multi-target paths, which always construct this object.
+        self.fine_candidates = (
+            int(fine_candidates) if fine_candidates is not None
+            else _fine_candidate_limit()
+        )
         #: Halcon's Metric: require the same contrast, or accept an
         #: inverted part as well.
         self.metric = str(metric)
@@ -1491,7 +1500,9 @@ class TemplatePoint:
         obj.coarse_template_side = int(pyramid_setting(data, "coarse_template_side", 128))
         # from_dict bypasses __init__, so every attribute the constructor sets has
         # to be restored here; a missing one only shows up when measure() reads it.
-        obj.fine_candidates = int(data.get("fine_candidates", DEFAULT_FINE_CANDIDATES))
+        obj.fine_candidates = (
+            int(data["fine_candidates"]) if "fine_candidates" in data
+            else _fine_candidate_limit())
         obj.metric = str(data.get("metric", "use_polarity"))
         obj.min_verify_level = max(0, int(data.get("min_verify_level", 0)))
         obj.algorithm = str(data.get("algorithm", "ncc"))
@@ -1622,7 +1633,9 @@ class TemplatePoint:
         obj.coarse_template_side = int(pyramid_setting(data, "coarse_template_side", 128))
         # from_dict bypasses __init__, so every attribute the constructor sets has
         # to be restored here; a missing one only shows up when measure() reads it.
-        obj.fine_candidates = int(data.get("fine_candidates", DEFAULT_FINE_CANDIDATES))
+        obj.fine_candidates = (
+            int(data["fine_candidates"]) if "fine_candidates" in data
+            else _fine_candidate_limit())
         obj.metric = str(data.get("metric", "use_polarity"))
         obj.min_verify_level = max(0, int(data.get("min_verify_level", 0)))
         obj.algorithm = str(data.get("algorithm", "ncc"))

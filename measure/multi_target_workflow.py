@@ -75,7 +75,7 @@ from measure.measure_template import (
     TemplatePoint,
     ThresholdPreprocessor,
     _PREPROCESSOR_REGISTRY,
-    DEFAULT_FINE_CANDIDATES,
+    _fine_candidate_limit,
     pyramid_setting,
     _deserialize_preprocessor,
 )
@@ -2423,7 +2423,11 @@ class MultiTargetWorkflow:
         tp.decimate_exponent = pyramid_setting(meta, "decimate_exponent", 0)
         tp.coarse_template_side = pyramid_setting(meta, "coarse_template_side", 128)
         # __new__ bypasses __init__: every attribute it sets must be restored here.
-        tp.fine_candidates = int(meta.get("fine_candidates", DEFAULT_FINE_CANDIDATES))
+        # An asset that never pinned the value follows the deployment setting,
+        # exactly as a freshly constructed TemplatePoint does.
+        tp.fine_candidates = (
+            int(meta["fine_candidates"]) if "fine_candidates" in meta
+            else _fine_candidate_limit())
         tp.metric = str(meta.get("metric", "use_polarity"))
         tp.min_verify_level = max(0, int(meta.get("min_verify_level", 0)))
         tp.algorithm = str(meta.get("algorithm", "ncc"))

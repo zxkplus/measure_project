@@ -1598,3 +1598,60 @@ def run_all_tests():
 if __name__ == '__main__':
     success = run_all_tests()
     sys.exit(0 if success else 1)
+
+
+# ===========================================================================
+# Fine-candidate budget
+# ===========================================================================
+
+class TestFineCandidateBudget:
+    """``MEASURE_TEMPLATE_FINE_CANDIDATES`` must actually reach the matcher.
+
+    The two-stage search refines every coarse neighbourhood it kept, and each
+    refinement costs a full-resolution rescan.  The documented deployment knob
+    was read by a helper that nothing called, so models silently stayed at the
+    cap of 100 while the docstring promised the environment variable worked.
+    """
+
+    def test_default_is_the_historical_cap(self, monkeypatch):
+        monkeypatch.delenv("MEASURE_TEMPLATE_FINE_CANDIDATES", raising=False)
+        ref = create_synthetic_reference()
+        point = TemplatePoint(ref, click_row=100, click_col=100, template_size=80)
+        assert point.fine_candidates == 100
+
+    def test_environment_variable_reaches_a_new_instance(self, monkeypatch):
+        monkeypatch.setenv("MEASURE_TEMPLATE_FINE_CANDIDATES", "1")
+        ref = create_synthetic_reference()
+        point = TemplatePoint(ref, click_row=100, click_col=100, template_size=80)
+        assert point.fine_candidates == 1
+
+    def test_an_explicit_argument_wins_over_the_environment(self, monkeypatch):
+        monkeypatch.setenv("MEASURE_TEMPLATE_FINE_CANDIDATES", "1")
+        ref = create_synthetic_reference()
+        point = TemplatePoint(ref, click_row=100, click_col=100,
+                              template_size=80, fine_candidates=7)
+        assert point.fine_candidates == 7
+
+    def test_a_restored_asset_without_the_key_follows_the_environment(
+        self, monkeypatch, tmp_path,
+    ):
+        ref = create_synthetic_reference()
+        point = TemplatePoint(ref, click_row=100, click_col=100, template_size=80)
+        data = point.to_dict()
+        data.pop("fine_candidates", None)       # an asset that never pinned it
+
+        monkeypatch.setenv("MEASURE_TEMPLATE_FINE_CANDIDATES", "3")
+        restored = TemplatePoint.from_dict(dict(data))
+        assert restored.fine_candidates == 3
+
+    def test_a_restored_asset_with_the_key_keeps_its_own_value(
+        self, monkeypatch,
+    ):
+        ref = create_synthetic_reference()
+        point = TemplatePoint(ref, click_row=100, click_col=100,
+                              template_size=80, fine_candidates=9)
+        data = point.to_dict()
+
+        monkeypatch.setenv("MEASURE_TEMPLATE_FINE_CANDIDATES", "1")
+        restored = TemplatePoint.from_dict(dict(data))
+        assert restored.fine_candidates == 9
