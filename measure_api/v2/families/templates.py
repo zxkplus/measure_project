@@ -411,6 +411,9 @@ class TemplateSearch(StrictModel):
     pyramid_max_template_size: int = Field(default=128, ge=8, le=32768)
     # None resolves to MEASURE_V2_TEMPLATE_FINE_POLICY (default "neighborhood").
     fine_search_policy: Optional[Literal["neighborhood", "whole"]] = None
+    # Translation freedom, in pixels, on *each* side of the refinement window:
+    # the engine sizes that window from the rotated variant's bounding box plus
+    # twice this value, so it is exactly how far the coarse centre may be wrong.
     fine_search_expand_px: int = Field(default=24, ge=0, le=4096)
     # None refines every coarse neighborhood (the pre-change cost); a positive
     # bound is a cost/accuracy trade-off validated per model.

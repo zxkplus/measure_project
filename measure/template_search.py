@@ -98,6 +98,37 @@ def search_threads() -> int:
     return max(1, min(DEFAULT_SEARCH_THREADS, machines))
 
 
+#: How much a coarse score may still grow on the way down to full resolution.
+#: A neighbourhood whose coarse score sits this far below an already refined
+#: match cannot win, so refining it would only buy a full-resolution scan.
+#:
+#: Off by default (0). The bound is empirical, not a proof: the reference model
+#: drifts only 0.0185 from coarse to fine, but a 32x24 flat support does not --
+#: its coarse ranking can put the peak a whole grid cell away, and a 0.10 slack
+#: then answers 32 deg where the truth is 35 (see
+#: ``tests/v2/test_template_imports.py``). Enabling it is a per-model decision
+#: validated against that model's own numbers; ``MEASURE_TEMPLATE_NEIGHBOURHOOD_SLACK``
+#: takes the value, and 2 or more disables the bound (no score can differ that
+#: much).
+DEFAULT_NEIGHBOURHOOD_SCORE_SLACK = 0.0
+
+
+def neighbourhood_score_slack() -> float:
+    """Return how far below the best refined score a coarse peak may sit.
+
+    Returns:
+        ``MEASURE_TEMPLATE_NEIGHBOURHOOD_SLACK`` when it parses (2 or more
+        disables pruning), otherwise ``DEFAULT_NEIGHBOURHOOD_SCORE_SLACK``.
+    """
+    configured = os.getenv("MEASURE_TEMPLATE_NEIGHBOURHOOD_SLACK", "").strip()
+    if configured:
+        try:
+            return float(configured)
+        except ValueError:
+            pass  # An unusable value is treated as unconfigured.
+    return DEFAULT_NEIGHBOURHOOD_SCORE_SLACK
+
+
 #: The polarity policies Halcon's ``Metric`` offers.
 METRIC_VALUES = ("use_polarity", "ignore_global_polarity")
 
@@ -122,6 +153,11 @@ class SearchOptions:
     coarse_scale_step: float = 0.1
     decimate_exponent: int = 0
     coarse_template_side: int = 128
+    #: Translation freedom, in pixels, that the full-resolution refinement
+    #: window offers on *each* side of the coarse candidate. The window is the
+    #: rendered variant's bounding box plus twice this value, so it means what
+    #: it says: how wrong the coarse centre is allowed to be before the true
+    #: peak falls outside the window.
     fine_search_radius_px: float = 24.0
     fine_candidates: Optional[int] = None
     angle_list: Optional[Tuple[float, ...]] = None
@@ -1049,6 +1085,12 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
     # The greedy selection is order-stable, so capping the finished list and
     # stopping the loop at the cap keep the same prefix; taking the prefix here
     # lets the diagnostics report both the available and the refined count.
+    #
+    # The list is strongest-first, which is what lets the loop below stop early:
+    # once the best refined score is known, a coarse peak still this far below
+    # it cannot win however much it improves, so its full-resolution scan is
+    # pure cost. That is the bounded-correlation argument applied between
+    # neighbourhoods rather than inside one correlation.
     available = suppress(coarse.value.matches, options.max_overlap)
     fine_limit = options.resolved_fine_candidates()
     neighbourhoods = available[:fine_limit] if fine_limit else available
@@ -1069,9 +1111,31 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
     refined: List[TemplateMatch] = []
     searched = 0
     refine_stats: dict = {}
+    # One whole coarse step to either side, not half. A gap between coarse
+    # samples is at most ``coarse_angle_step_rad``, so half a step would be
+    # enough *if* the coarse peak always landed in the cell nearest the truth.
+    # On a flat score surface it does not: `test_import_rotated_gui_template
+    # _and_match_known_pose` teaches a 32x24 support whose coarse peak sits one
+    # cell (5 deg) away from the true angle, and a half-step window then stopped
+    # at 32 deg where the answer was 35. The wider window costs poses, not
+    # correctness, so it stays.
+    slack = neighbourhood_score_slack()
+    # ``max_matches == 0`` asks for every instance, so no neighbourhood may be
+    # skipped; otherwise a neighbourhood is only refuted once enough matches to
+    # satisfy the request have already been refined.
+    prune = options.max_matches != 0 and 0.0 < slack < 2.0
+    minimum_refined = max(1, int(options.max_matches))
+    best_refined = -2.0
+    refined_count = 0
+    skipped_neighbourhoods = 0
     for anchor in neighbourhoods:
+        if (prune and refined_count >= minimum_refined
+                and float(anchor.score) + slack < best_refined):
+            skipped_neighbourhoods += 1
+            continue
         local_angles = ([a for a in fine_angles
-                         if abs(a - anchor.angle_rad) <= options.coarse_angle_step_rad + 1e-12]
+                         if abs(a - anchor.angle_rad)
+                         <= options.coarse_angle_step_rad + 1e-12]
                         if options.coarse_fine else [anchor.angle_rad])
         local_scales = ([s for s in fine_scales
                          if abs(s - anchor.scale) <= options.coarse_scale_step + 1e-12]
@@ -1095,7 +1159,10 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
                                           local_angles, local_scales, image_space,
                                           refine_stats)
         searched += len(local_angles) * len(local_scales)
+        refined_count += 1
         refined.extend(found)
+        for match in found:
+            best_refined = max(best_refined, float(match.score))
 
     distinct = suppress(refined, options.max_overlap)
     diagnostics.update(ambiguity_report(distinct, _support_longest(prepared)))
@@ -1107,6 +1174,9 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
         "ncc_evaluations": searched,
         "pruned_variant_count": len(coarse.value.matches),
         "fine_neighborhoods": len(neighbourhoods),
+        "fine_neighborhoods_refined": refined_count,
+        "fine_neighborhoods_skipped": skipped_neighbourhoods,
+        "fine_score_slack": float(slack) if prune else None,
         "unavailable_variant_count": int(
             coarse.diagnostics.get("unavailable_variant_count", 0) or 0)
             + int(refine_stats.get("unavailable", 0)),
@@ -1114,9 +1184,19 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
     })
     # Only the full-resolution refinement picks the windows, and only it can say
     # how large they were; a verify-level rescan happens in a decimated frame.
+    # Report the radius it actually used rather than the one it planned: the
+    # window is per-neighbourhood now, so a single pre-computed number would
+    # describe a window no neighbourhood ever had.
     if not verify_level:
-        diagnostics["fine_search_radius"] = _fine_radius_px(prepared, options)
-        diagnostics["fine_windows"] = list(refine_stats.get("windows", ()))
+        windows = list(refine_stats.get("windows", ()))
+        if windows:
+            diagnostics["fine_search_radius"] = 0.5 * float(max(
+                max(entry["width"], entry["height"]) for entry in windows))
+        else:
+            height, width = np.asarray(prepared.pixels).shape[:2]
+            diagnostics["fine_search_radius"] = 0.5 * float(
+                max(height, width) + 2.0 * float(options.fine_search_radius_px))
+        diagnostics["fine_windows"] = windows
         diagnostics["bounded_outside"] = bool(refine_stats.get("bounded_outside", False))
     if not selected:
         return invalid(image_space, "no_matches", diagnostics)
@@ -1468,36 +1548,54 @@ def _decimate_pair(gray: Array, prepared: PreparedSupport, factor: float, *,
     return small_gray, small
 
 
-def _fine_radius_px(prepared: PreparedSupport, options: SearchOptions) -> float:
-    """Return the half-side of a full-resolution refinement window.
+def _fine_span(prepared: PreparedSupport, options: SearchOptions,
+               angles: List[float], scales: List[float]) -> Tuple[int, int]:
+    """Return the full-resolution refinement window for one neighbourhood.
 
-    Two terms, because the window has to satisfy two independent constraints:
+    The window has to satisfy two independent constraints, and they *add*
+    rather than compete:
 
-    * **half the support diagonal** so the rotated support fits whole. A centred
-      box reaches ``diagonal / 2`` from its centre under *any* rotation, so this
-      is the exact requirement, not an approximation of the longest side.
-    * **``fine_search_radius_px``** for how wrong the coarse centre may be: half
-      a coarse pixel plus the rotation/translation coupling of a thinned pose
-      grid.
+    * the **rendered variant's bounding box**, so the rotated support fits
+      whole. It is read from :func:`variant_size`, the same geometry
+      :func:`render_variant` uses, so the window is exactly as large as the
+      variant that has to fit in it -- at every angle of the local grid, not
+      just at zero.
+    * **``fine_search_radius_px``** on *each* side, for how wrong the coarse
+      centre may be: half a coarse pixel mapped back to full resolution plus
+      the rotation/translation coupling of a thinned pose grid.
 
-    They add. Taking the maximum of the two instead — as this did — leaves a
-    small support unable to absorb any coarse error at all: a 32x24 support got
-    a 24 px radius where it needs 20 px of its own extent *plus* the margin, so
-    a coarse candidate one pixel early found nothing in its window.
+    Sizing the first term from the support *diagonal* instead -- as this did --
+    makes the box reach ``diagonal / 2`` in every direction, which a centred
+    rotation only needs when the angle is unrestricted. At one angle it left a
+    1560 px support with a 346 px translation freedom where 24 px was
+    requested, and the surplus cost a full-resolution correlation over 484k
+    positions instead of 2.4k.
 
-    The radius is clipped to the search area by the caller, so asking for more
+    The span is clipped to the search area by the caller, so asking for more
     than the frame never costs a second full-frame scan per candidate.
 
     Args:
         prepared: Immutable prepared support (full resolution).
         options: Search policy carrying the coarse-error margin.
+        angles: Fine angles evaluated in this neighbourhood, radians.
+        scales: Fine scales evaluated in this neighbourhood.
 
     Returns:
-        Half-side in pixels, at least one.
+        ``(span_x, span_y)`` in pixels, each at least one and at least the
+        largest variant it must hold.
     """
-    height, width = np.asarray(prepared.pixels).shape[:2]
-    extent = 0.5 * math.hypot(float(width), float(height))
-    return float(max(1.0, extent + float(options.fine_search_radius_px)))
+    support = np.asarray(prepared.pixels)
+    variant_w = variant_h = 0
+    for angle in angles or [0.0]:
+        for scale in scales or [1.0]:
+            width, height = variant_size(support, angle, scale, origin=prepared.origin)
+            variant_w = max(variant_w, int(width))
+            variant_h = max(variant_h, int(height))
+    if variant_w <= 0 or variant_h <= 0:
+        variant_h, variant_w = (int(value) for value in support.shape[:2])
+    margin = max(0.0, float(options.fine_search_radius_px))
+    return (max(1, int(math.ceil(variant_w + 2.0 * margin))),
+            max(1, int(math.ceil(variant_h + 2.0 * margin))))
 
 
 def _rescale_match(match: TemplateMatch, scale: float,
@@ -1543,8 +1641,9 @@ def _rescan_neighbourhood(gray: Array, prepared: PreparedSupport,
     """Rescan one coarse neighbourhood at full resolution.
 
     The window is centred on the coarse match mapped back to full resolution and
-    is sized from the support's own extent plus ``fine_search_radius_px``, so it
-    never depends on the whole frame.
+    is sized from the largest variant the local pose grid renders plus
+    ``fine_search_radius_px`` on each side (see :func:`_fine_span`), so it never
+    depends on the whole frame.
 
     Args:
         gray: Full-resolution ``float32`` inspection image.
@@ -1559,21 +1658,20 @@ def _rescan_neighbourhood(gray: Array, prepared: PreparedSupport,
     Returns:
         Matches found inside the window, in full-resolution coordinates.
     """
-    support_shape = np.asarray(prepared.pixels).shape[:2]
     height, width = gray.shape[:2]
     centre_x, centre_y = anchor.center[0] / factor, anchor.center[1] / factor
     # The window is clipped to the search area below, so it never needs an extra
-    # cap. A cap is in fact harmful: anything below the support's own extent
-    # leaves the support unable to fit the window, and a support larger than the
-    # frame is no longer padded, so the refinement would find nothing at all.
-    radius = _fine_radius_px(prepared, options)
-    # The window must be able to hold the support whole, because the search no
+    # cap. A cap is in fact harmful: anything below the largest variant's own
+    # extent leaves that variant unable to fit the window, and a support larger
+    # than the frame is no longer padded, so the refinement would find nothing.
+    span_x, span_y = _fine_span(prepared, options, angles, scales)
+    # The window must be able to hold every variant whole, because the search no
     # longer pads. When the candidate sits near a border, clipping would shrink
     # the window below the support; slide it instead of shrinking it. The
     # support fits the frame (checked before scanning), so a window of at least
     # the support's size always exists.
-    span_x = min(width, max(int(math.ceil(2.0 * radius)), int(support_shape[1])))
-    span_y = min(height, max(int(math.ceil(2.0 * radius)), int(support_shape[0])))
+    span_x = max(1, min(width, span_x))
+    span_y = max(1, min(height, span_y))
     left = int(min(max(0, round(centre_x - span_x / 2.0)), width - span_x))
     top = int(min(max(0, round(centre_y - span_y / 2.0)), height - span_y))
     right = min(width, left + span_x)
