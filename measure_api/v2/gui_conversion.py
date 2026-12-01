@@ -52,6 +52,7 @@ from measure_api.v2.legacy_conversion import (
     PRIMITIVES,
     CompatibilityDiagnostic,
     convert_parameters,
+    declared_composed_parameters,
     diagnostic,
     legacy_preprocessing,
 )
@@ -410,7 +411,11 @@ def normalize_manifest(
                 "object parameters must be an object",
                 [diagnostic(path + ".parameters", "malformed_configuration", str(label))],
             )
-        tools.append({"object_type": kind, "label": label, "params": dict(parameters)})
+        # A composed object keeps its dependencies in the manifest's positional
+        # ``input_labels``, not in ``parameters``; without this the recipe would
+        # reference labels that were never mapped to parameters.
+        merged = {**declared_composed_parameters(kind, item), **parameters}
+        tools.append({"object_type": kind, "label": label, "params": merged})
     labels = [tool["label"] for tool in tools]
     if len(set(labels)) != len(labels):
         raise GuiConversionError(

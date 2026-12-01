@@ -146,3 +146,59 @@ def test_target_result_to_dict_accepts_plain_mapping_results(tmp_path):
     _, pixels, taught = _model(tmp_path)
     payload = taught.measure(pixels)[0].to_dict()
     assert payload["measurements"]["circle_1"]["center_col"] == pytest.approx(200.0, abs=1.5)
+
+
+def _composed_model(tmp_path):
+    """A taught model whose measurements include the composed segment distance.
+
+    A composed object stores its dependencies positionally in the manifest's
+    ``input_labels`` while ``parameters`` stays empty, so conversion has to map
+    them back to named parameters before the graph can be wired.
+    """
+    pixels = np.zeros((300, 400), np.uint8)
+    cv2.circle(pixels, (200, 150), 60, 255, -1)
+    taught = MultiTargetWorkflow()
+    taught.teach_template(
+        pixels,
+        center=(150.0, 200.0),
+        size=(200.0, 200.0),
+        angle_deg=0.0,
+        match_score_threshold=0.5,
+        angle_range=(-15.0, 15.0),
+        angle_step=5.0,
+        max_matches=1,
+    )
+    for label, row in (("top_line", 100.0), ("bottom_line", 200.0)):
+        taught.add_measurement(
+            "FitLine",
+            label,
+            start=(row, 60.0),
+            end=(row, 340.0),
+            measure_length1=10.0,
+            measure_length2=20.0,
+            num_measures=10,
+            sigma=1.0,
+            threshold=20.0,
+            transition="all",
+        )
+    taught.add_measurement(
+        "TwoLinesDistance", "gap",
+        line_a_label="top_line", line_b_label="bottom_line",
+    )
+    directory = tmp_path / "composed"
+    taught.save(str(directory))
+    np.save(str(directory / "reference.npy"), pixels)
+    return directory
+
+
+def test_conversion_maps_the_composed_segment_distance(tmp_path):
+    directory = _composed_model(tmp_path)
+    bundle = convert_gui_model(directory, tmp_path / "bundle", recipe_id="composed")
+
+    segment = next(
+        node for node in bundle.recipe.nodes
+        if node.operation == "geometry.segment-distances"
+    )
+    assert set(segment.inputs) == {"line_a", "line_b"}
+    providers = {node.id for node in bundle.recipe.nodes}
+    assert {binding.node for binding in segment.inputs.values()} <= providers

@@ -177,16 +177,35 @@ HTTP 422 rather than being clamped.
 - Multi-target detection returning top-k instances from one call. v2's `/template-matches`
   returns matches but there is no equivalent single "detect then measure everything" call.
 - Manifest v3.0 model assets consumable by the GUI, v1, and the migration script.
-- `TwoLinesDistance` (average distance between two line segments, tolerant of a
-  small tilt). It has **no** v2 geometry operation, so a GUI model that uses it is
-  refused by `gui_conversion` with `unsupported_tool` instead of being silently
-  dropped. Adding `/geometry/segment-distances` is the follow-up if a v2 consumer
-  needs it; until then, do not port a model that depends on this composed type.
 
 Both sides compute `ellipticity` / `sampled_diameter_spread` with the same formula
 (`2 * (max_radius - min_radius)`); only v2 names it in a way that warns it is not true
 roundness. If a customer acceptance criterion involves roundness, confirm which definition
 is intended.
+
+### Segment geometry that now exists in both (**not** a divergence)
+
+`TwoLinesDistance` used to be v1-only: v2 had no geometry operation for it, so a model that
+used it was refused by `gui_conversion` with `unsupported_tool`. Both the operation
+(`POST /api/v2/geometry/segment-distances`) and the conversion mapping
+(`TwoLinesDistance` → `geometry.segment-distances`) now exist; see
+[`ATOMIC_MEASUREMENTS.md`](../../v2/ATOMIC_MEASUREMENTS.md) for the full field list. Two rules
+matter when comparing the generations:
+
+- **Endpoints come in two layers.** A fitted line's reported `start`/`end` are inflated by 10% of
+  the sample span at each end (a drawing convention inherited from `fit_line_points`).
+  `start_measured`/`end_measured` — `measured_start_*`/`measured_end_*` on the engine
+  `LineResult` — carry the support the probes actually covered, and the segment distance uses
+  *those* to choose its datum and to report `reference_length`, `other_length` and `wedge`. v1 and
+  v2 apply the same rule, so the numbers agree; a consumer that reads `start`/`end` directly will
+  see a segment 20% longer and a `wedge` inflated by the same factor.
+- **`TwoPointsLine` has no inflation on either side.** Two points define the segment, so its
+  endpoints are the points themselves (v2 delegates to `line_through_points`, not to the
+  least-squares fit that adds the overhang).
+
+The distance itself does not depend on which endpoint layer is used — the mean of the two endpoint
+distances equals the distance from the shorter segment's midpoint to the longer line — so the
+endpoint rule changes only the diagnostics and, for a mixed fitted/exact pair, the datum choice.
 
 ---
 

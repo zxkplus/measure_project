@@ -8,14 +8,22 @@ from measure_api.v2.timing import timed
 import numpy as np
 from pydantic import Field
 
-from measure.computation_types import CircleValue, LineValue, Space, observed
+from measure.computation_types import (
+    CircleValue,
+    ComputationContractError,
+    LineValue,
+    Space,
+    observed,
+)
 from measure.geometric_fits import fit_circle_points, fit_line_points
 from measure.geometry_ops import (
     line_angle as shared_line_angle,
+    line_through_points as shared_line_through_points,
     point_circle_distance as shared_point_circle_distance,
     point_distance as shared_point_distance,
     point_line_distance as shared_point_line_distance,
     sampled_diameter_spread as shared_sampled_diameter_spread,
+    segment_distance as shared_segment_distance,
 )
 from measure_api.v2.atomic_types import (
     Circle, FitDiagnostics, Line, Observation, PositionedPoint, Scalar,
@@ -90,7 +98,11 @@ def fit_line(request: PointFitRequest, context: CalculationContext) -> LineFitRe
         valid=True, frame=request.frame, unit=request.unit, samples=request.points,
         line=Line(valid=True, a=a, b=b, c=c, frame=request.frame, unit=request.unit,
                   start=Point(x=data['start'][1], y=data['start'][0]),
-                  end=Point(x=data['end'][1], y=data['end'][0])),
+                  end=Point(x=data['end'][1], y=data['end'][0]),
+                  start_measured=Point(x=data['measured_start'][1],
+                                       y=data['measured_start'][0]),
+                  end_measured=Point(x=data['measured_end'][1],
+                                     y=data['measured_end'][0])),
         diagnostics=fit_diagnostics(data),
     )
 
@@ -185,7 +197,13 @@ class TwoPointRequest(CalculationRequest):
 
 
 def two_point_line(request: TwoPointRequest, context: CalculationContext) -> LineFitResult:
-    """Construct a normalized xy line through two compatible observed points.
+    """Construct the exact normalized xy line through two compatible observed points.
+
+    The two points *are* the segment, so its endpoints are the points themselves.
+    A fitted line instead reports a display segment extended by 10% of the sample
+    span at each end, because its probes overshoot the drawn line; copying that
+    convention here would invent extent the caller never supplied and would make a
+    downstream comparison of segment lengths wrong.
 
     Args:
         request: Typed two observed points with compatible coordinate frames and units.
@@ -193,8 +211,9 @@ def two_point_line(request: TwoPointRequest, context: CalculationContext) -> Lin
             access.
 
     Returns:
-        Observed normalized line, selected samples and independently computed residual
-        quality.
+        Observed normalized line whose endpoints are the supplied points in the
+        canonical ``d = (-b, a)`` order, or an invalid observation carrying
+        ``coincident_points`` / ``invalid_input``.
     """
     first, second = request.point_a, request.point_b
     valid = compatible(first, second) and first.point is not None and second.point is not None
@@ -202,8 +221,29 @@ def two_point_line(request: TwoPointRequest, context: CalculationContext) -> Lin
         line = Line(valid=False, reason='invalid_input', frame=first.frame, unit=first.unit)
         return LineFitResult(valid=False, reason='invalid_input', frame=first.frame,
                              unit=first.unit, line=line, diagnostics=FitDiagnostics(sample_count=0))
-    return fit_line(PointFitRequest(points=[first.point, second.point],
-                                    frame=first.frame, unit=first.unit), context)
+    space = Space(first.frame, first.unit)
+    built = shared_line_through_points(
+        observed(space, (first.point.x, first.point.y)),
+        observed(space, (second.point.x, second.point.y)))
+    if not built.valid:
+        reason = built.reason or 'invalid_input'
+        return LineFitResult(
+            valid=False, reason=reason, frame=first.frame, unit=first.unit,
+            line=Line(valid=False, reason=reason, frame=first.frame, unit=first.unit),
+            samples=[first.point, second.point],
+            diagnostics=FitDiagnostics(sample_count=2),
+        )
+    a, b, c = built.value.coefficients
+    (start_x, start_y), (end_x, end_y) = built.value.start, built.value.end
+    return LineFitResult(
+        valid=True, frame=first.frame, unit=first.unit,
+        line=Line(valid=True, a=a, b=b, c=c, frame=first.frame, unit=first.unit,
+                  start=Point(x=start_x, y=start_y), end=Point(x=end_x, y=end_y)),
+        samples=[first.point, second.point],
+        diagnostics=FitDiagnostics(sample_count=2, residuals=[0.0, 0.0],
+                                   mean_absolute_error=0.0, max_absolute_error=0.0,
+                                   rms_error=0.0),
+    )
 
 
 def point_distance(request: TwoPointRequest, context: CalculationContext) -> Scalar:
@@ -341,12 +381,126 @@ def circle_dimensions(
                                   sampled_diameter_spread=spread, **common)
 
 
+class SegmentDistanceRequest(CalculationRequest):
+    line_a: Line
+    line_b: Line
+
+
+class SegmentDistanceResult(Observation):
+    """Average distance between two segments, plus the diagnostics that qualify it.
+
+    ``value`` is the number a recipe binds; the remaining fields explain why it can
+    be trusted: the datum the pair implied, its two opposite answers, the spread of
+    the shorter segment's endpoints along the reference and how much the segments
+    overlap tangentially.  A nominally parallel pair whose measured lines are not
+    exactly parallel gets a defined value here instead of an infinite-line distance
+    that would blow up with the tilt.
+    """
+
+    #: Same number as ``distance_forward``; duplicated because the ``value`` port
+    #: must be a plain number while the diagnostics stay named scalars.
+    value: Optional[float] = None
+    reference: Optional[str] = None
+    distance_forward: Optional[Scalar] = None
+    distance_reverse: Optional[Scalar] = None
+    swap_delta: Optional[Scalar] = None
+    wedge: Optional[Scalar] = None
+    tilt: Optional[Scalar] = None
+    tangential_overlap: Optional[Scalar] = None
+    warnings: List[str] = Field(default_factory=list)
+
+
+def _segment_value(line: Line) -> LineValue:
+    """Build a typed segment from an observed line, preferring its measured extent.
+
+    Args:
+        line: Observable line whose ``a``/``b``/``c`` are already validated.
+
+    Returns:
+        A ``LineValue`` carrying the measured endpoints, the display endpoints when
+        no measured pair was recorded, or no endpoints at all for an infinite line.
+
+    Raises:
+        ComputationContractError: When the coefficients or endpoints are unusable.
+    """
+    start, end = line.measured_or_display()
+    if start is None or end is None:
+        return LineValue((line.a, line.b, line.c))
+    return LineValue((line.a, line.b, line.c), start=(start.x, start.y),
+                     end=(end.x, end.y))
+
+
+def segment_distances(request: SegmentDistanceRequest,
+                      context: CalculationContext) -> SegmentDistanceResult:
+    """Measure the average distance between two observed segments.
+
+    The value is the mean perpendicular distance from the shorter segment's
+    endpoints to the longer segment's line, reported as a magnitude.  Because a
+    signed distance is affine along a straight segment, that mean is the distance
+    from the shorter segment's midpoint to the longer line: rotating a segment about
+    its own midpoint shows up as ``wedge`` instead of biasing the value.  Which
+    segment is the datum follows the measured lengths, never the displayed ones, and
+    beyond the shared tilt limit the quantity stops describing a distance between
+    the two segments and is refused.
+
+    Args:
+        request: Typed two observed segments with compatible coordinate frames and units.
+        context: Isolated operation identity, resource limits and verified shared-file
+            access.
+
+    Returns:
+        Observed distance with the datum, the reverse answer and the parallelity
+        diagnostics; an invalid observation still reports the diagnostics it managed
+        to measure, with ``missing_endpoints`` / ``degenerate_segment`` /
+        ``not_parallel`` as the reason.
+    """
+    first, second = request.line_a, request.line_b
+    common = {'frame': first.frame, 'unit': first.unit}
+    if not (compatible(first, second) and first.valid and second.valid):
+        return SegmentDistanceResult(valid=False, reason='invalid_input', **common)
+    space = Space(first.frame, first.unit)
+    try:
+        measured = shared_segment_distance(
+            observed(space, _segment_value(first)),
+            observed(space, _segment_value(second)))
+    except ComputationContractError as error:
+        return SegmentDistanceResult(valid=False, reason=error.code.split('.', 1)[-1],
+                                     **common)
+    diagnostics = dict(measured.diagnostics or {})
+
+    def scalar(key: str, unit: str = first.unit) -> Optional[Scalar]:
+        """Wrap one measured diagnostic as an observation in the request's space."""
+        value = diagnostics.get(key)
+        if value is None:
+            return None
+        return Scalar(valid=True, value=float(value), frame=first.frame, unit=unit)
+
+    return SegmentDistanceResult(
+        valid=measured.valid,
+        reason=None if measured.valid else measured.reason,
+        value=float(measured.value) if measured.valid else None,
+        reference=diagnostics.get('reference'),
+        distance_forward=scalar('distance_forward'),
+        distance_reverse=scalar('distance_reverse'),
+        swap_delta=scalar('swap_delta'),
+        wedge=scalar('wedge'),
+        tilt=scalar('tilt_deg', unit='deg'),
+        tangential_overlap=scalar('tangential_overlap', unit='fraction'),
+        warnings=list(diagnostics.get('warnings', ())),
+        **common,
+    )
+
+
 OPERATIONS.extend([
     Operation('/geometry/two-point-lines', TwoPointRequest, LineFitResult, two_point_line,
               'Construct a line through two points', 'geometry',
               {'line': 'line'}),
     Operation('/geometry/point-distances', TwoPointRequest, Scalar, point_distance,
               'Measure two-point distance', 'geometry', {'value': 'number'}),
+    Operation('/geometry/segment-distances', SegmentDistanceRequest, SegmentDistanceResult,
+              segment_distances, 'Measure the average distance between two segments',
+              'geometry', {'value': 'number', 'wedge': 'scalar', 'tilt': 'scalar',
+                           'tangential_overlap': 'scalar', 'distance_reverse': 'scalar'}),
     Operation('/geometry/line-angles', LineAngleRequest, Scalar, line_angle,
               'Measure smaller unsigned line angle', 'geometry', {'value': 'number'}),
     Operation('/geometry/point-circle-distances', PointCircleRequest, Scalar, point_circle_distance,

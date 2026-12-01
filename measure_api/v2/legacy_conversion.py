@@ -12,6 +12,7 @@ import numpy as np
 from pydantic import Field
 
 from measure.computation_types import invert_matrix
+from measure.object_specs import get_spec
 from measure_api.v2.calibration_assets import CalibrationApplicability
 from measure_api.v2.errors import ServiceError
 from measure_api.v2.files import ArtifactWriter, SharedFiles
@@ -308,6 +309,10 @@ COMPOSITIONS = {
         "geometry.line-angles",
         {"line_a": "line_a_label", "line_b": "line_b_label"},
     ),
+    "TwoLinesDistance": (
+        "geometry.segment-distances",
+        {"line_a": "line_a_label", "line_b": "line_b_label"},
+    ),
     "PointCircleDistance": (
         "geometry.point-circle-distances",
         {"point": "point_label", "circle": "circle_label"},
@@ -320,6 +325,35 @@ PRIMITIVES = {
     "FitCircle": ("measurements.circles", "circle"),
     "TemplateMatchPoint": ("measurements.template-points", "point"),
 }
+
+
+def declared_composed_parameters(kind: str, tool: Dict[str, Any]) -> Dict[str, str]:
+    """Map a composed tool's positional ``input_labels`` back to named parameters.
+
+    A GUI manifest records a composed object's dependencies as an ordered
+    ``input_labels`` list (in ``OBJECT_SPECS`` dependency order) and leaves
+    ``parameters`` empty, while an older project file inlined them under
+    ``params``.  Both shapes have to reach :data:`COMPOSITIONS` as
+    ``{"point_a_label": "tmpl_1", ...}``, otherwise a model that uses composed
+    tools converts to a recipe with unresolved dependencies.
+
+    Args:
+        kind: Object type of the tool, primitive or composed.
+        tool: Legacy tool entry that may carry ``input_labels``.
+
+    Returns:
+        The named dependency parameters, or an empty mapping when the tool is not a
+        composed type or its label count does not match the registry.
+    """
+    if kind not in COMPOSITIONS:
+        return {}
+    names = get_spec(kind).dep_param_names
+    labels = tool.get("input_labels")
+    if not isinstance(labels, list) or len(labels) != len(names):
+        return {}
+    return {name: str(label) for name, label in zip(names, labels)}
+
+
 PARAMETERS = {
     "EdgePoint": {
         "row",
@@ -687,13 +721,16 @@ def convert_normalized(
     for index, tool in enumerate(tools):
         kind, label, p = tool.get("object_type"), tool.get("label"), tool.get("params", {})
         path = "template_view.tools." + str(index)
-        for field in set(tool) - {"object_type", "label", "params", "_selected"}:
+        for field in set(tool) - {"object_type", "label", "params", "_selected",
+                                  "input_labels", "input_object_ids", "object_id"}:
             diagnostics.append(
                 diagnostic(path + "." + field, "unsupported_field", "Unknown legacy tool field")
             )
         if kind not in PRIMITIVES and kind not in COMPOSITIONS:
             diagnostics.append(diagnostic(path + ".object_type", "unsupported_tool", str(kind)))
             continue
+        if kind in COMPOSITIONS:
+            p = {**declared_composed_parameters(kind, tool), **p}
         allowed = PARAMETERS.get(kind, set(COMPOSITIONS.get(kind, (None, {}))[1].values()))
         if set(p) - allowed:
             diagnostics.append(

@@ -4021,6 +4021,127 @@
         }
       }
     },
+    "/api/v2/geometry/segment-distances": {
+      "post": {
+        "tags": [
+          "geometry"
+        ],
+        "summary": "Measure the average distance between two segments",
+        "operationId": "geometry.segment-distances",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SegmentDistanceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResponse_SegmentDistanceResult_"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Gone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unprocessable Entity",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too Many Requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted; query the retained operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResponse_SegmentDistanceResult_"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v2/geometry/line-angles": {
       "post": {
         "tags": [
@@ -13582,6 +13703,26 @@
                 "type": "null"
               }
             ]
+          },
+          "start_measured": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Point"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "end_measured": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Point"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -13590,7 +13731,7 @@
           "valid"
         ],
         "title": "Line",
-        "description": "Normalized infinite a*x+b*y+c=0 line with optional measured endpoints."
+        "description": "Normalized infinite a*x+b*y+c=0 line with optional endpoints.\n\n``start``/``end`` are the segment this line is drawn and reported with.  A\nfitted line inflates them by 10% of the sample span at each end so the drawing\ndoes not stop exactly on the outermost probe; ``start_measured``/``end_measured``\ncarry the support the probes actually covered.  They are absent when the\ndisplayed endpoints already are the measured extent (a two-point segment), so a\nconsumer must fall back to ``start``/``end`` — use ``measured_or_display()``\nrather than reading the fields directly."
       },
       "LineAngleRequest": {
         "properties": {
@@ -16879,6 +17020,85 @@
           "created_at"
         ],
         "title": "OperationResponse[Scalar]"
+      },
+      "OperationResponse_SegmentDistanceResult_": {
+        "properties": {
+          "operation_id": {
+            "type": "string",
+            "title": "Operation Id"
+          },
+          "operation": {
+            "type": "string",
+            "title": "Operation"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "cancelling",
+              "succeeded",
+              "failed",
+              "cancelled",
+              "timed_out"
+            ],
+            "title": "State"
+          },
+          "trace_id": {
+            "type": "string",
+            "title": "Trace Id"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SegmentDistanceResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ErrorDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "diagnostics": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Diagnostics"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "operation_id",
+          "operation",
+          "state",
+          "trace_id",
+          "created_at"
+        ],
+        "title": "OperationResponse[SegmentDistanceResult]"
       },
       "OperationResponse_SimilarityEstimateResult_": {
         "properties": {
@@ -21715,6 +21935,186 @@
         "title": "SearchRegion",
         "description": "Axis-aligned inspection search window, in full image pixels."
       },
+      "SegmentDistanceRequest": {
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "sync",
+              "async"
+            ],
+            "title": "Mode",
+            "default": "sync"
+          },
+          "wait_ms": {
+            "type": "integer",
+            "maximum": 60000.0,
+            "minimum": 0.0,
+            "title": "Wait Ms",
+            "default": 10000
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "maximum": 3600000.0,
+            "minimum": 1.0,
+            "title": "Timeout Ms",
+            "default": 60000
+          },
+          "idempotency_key": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idempotency Key"
+          },
+          "line_a": {
+            "$ref": "#/components/schemas/Line"
+          },
+          "line_b": {
+            "$ref": "#/components/schemas/Line"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "line_a",
+          "line_b"
+        ],
+        "title": "SegmentDistanceRequest"
+      },
+      "SegmentDistanceResult": {
+        "properties": {
+          "valid": {
+            "type": "boolean",
+            "title": "Valid"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "frame": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Frame",
+            "default": "source"
+          },
+          "unit": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Unit",
+            "default": "px"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "reference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reference"
+          },
+          "distance_forward": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Scalar"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "distance_reverse": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Scalar"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "swap_delta": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Scalar"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "wedge": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Scalar"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tilt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Scalar"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tangential_overlap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Scalar"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Warnings"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "valid"
+        ],
+        "title": "SegmentDistanceResult",
+        "description": "Average distance between two segments, plus the diagnostics that qualify it.\n\n``value`` is the number a recipe binds; the remaining fields explain why it can\nbe trusted: the datum the pair implied, its two opposite answers, the spread of\nthe shorter segment's endpoints along the reference and how much the segments\noverlap tangentially.  A nominally parallel pair whose measured lines are not\nexactly parallel gets a defined value here instead of an infinite-line distance\nthat would blow up with the tilt."
+      },
       "SimilarityEstimateRequest": {
         "properties": {
           "mode": {
@@ -23842,7 +24242,7 @@
             "maximum": 32768.0,
             "minimum": 8.0,
             "title": "Pyramid Max Template Size",
-            "default": 400
+            "default": 128
           },
           "fine_search_policy": {
             "anyOf": [
@@ -23887,6 +24287,31 @@
             ],
             "title": "Fine Angle Policy",
             "default": "dense"
+          },
+          "metric": {
+            "type": "string",
+            "enum": [
+              "use_polarity",
+              "ignore_global_polarity"
+            ],
+            "title": "Metric",
+            "default": "use_polarity"
+          },
+          "algorithm": {
+            "type": "string",
+            "enum": [
+              "ncc",
+              "shape"
+            ],
+            "title": "Algorithm",
+            "default": "ncc"
+          },
+          "min_contrast": {
+            "type": "number",
+            "maximum": 255.0,
+            "minimum": 0.0,
+            "title": "Min Contrast",
+            "default": 0.0
           }
         },
         "additionalProperties": false,

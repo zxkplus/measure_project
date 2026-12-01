@@ -162,6 +162,11 @@
   {
     "family": "Geometry",
     "method": "POST",
+    "path": "/api/v2/geometry/segment-distances"
+  },
+  {
+    "family": "Geometry",
+    "method": "POST",
     "path": "/api/v2/geometry/length-conversions"
   },
   {

@@ -48,8 +48,28 @@ return null geometry/value rather than a valid zero dimension.
 - `geometry.line-angles` takes `line_a`/`line_b`; returns the smaller unsigned angle in 0..90 degrees.
 - `geometry.point-circle-distances` takes positioned `point` and `circle`; returns the shortest
   circumference distance, including points inside the circle.
+- `geometry.segment-distances` takes two segments as `line_a`/`line_b` and returns the average
+  distance between them: the mean perpendicular distance from the shorter segment's endpoints to the
+  longer segment's line, reported as a magnitude. It reduces to the constant line-to-line distance
+  when the pair is parallel and stays defined (instead of diverging) for a slightly tilted pair. The
+  datum follows the measured lengths, so the answer is independent of the argument order except on an
+  exact length tie. Both segments need endpoints; an infinite line returns `missing_endpoints`. The
+  result carries `value` plus the diagnostics that qualify it: `reference`, `distance_forward`,
+  `distance_reverse`, `swap_delta`, `wedge` (how far the shorter segment's endpoints spread along the
+  reference), `tilt`, `tangential_overlap` and `warnings` (`tilt_exceeds_tolerance`,
+  `segments_cross`, `no_tangential_overlap`, `partial_overlap`, `datum_choice_matters`). Beyond 45
+  degrees of tilt the quantity stops describing a distance between the two segments: the observation
+  is invalid with `not_parallel` but still reports its measured tilt.
 - `geometry.circle-dimensions` takes circle and optional positioned samples; returns scalar radius,
   diameter and sampled diameter spread ports. Spread needs at least two valid compatible samples.
+
+A line's `start`/`end` are the segment it is drawn and reported with, and a **fitted** line inflates
+them by 10% of the sample span at each end so the drawing does not stop exactly on the outermost
+probe. `start_measured`/`end_measured` carry the support the probes actually covered and are present
+whenever the line was fitted from samples; a two-point segment omits them because its endpoints
+already are the measured extent. Anything that reasons about the segment itself — lengths, datum
+choice, tangential overlap — must use `measured_or_display()` rather than reading `start`/`end`,
+otherwise a fitted segment looks 20% longer than what was measured.
 
 All geometric composition requires compatible frames and units. A supplied invalid observation
 propagates invalidity. RMS comes directly from the selected samples' residuals. Sampled diameter

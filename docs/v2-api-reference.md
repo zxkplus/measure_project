@@ -13,7 +13,7 @@ inspect both state and validity.
 
 ## Route index
 
-70 required routes, including 61 calculation operations.
+71 required routes, including 62 calculation operations.
 Documentation/schema endpoints are served by FastAPI but excluded from its paths list.
 
 | Family | Method | Route | Calculation ID |
@@ -50,6 +50,7 @@ Documentation/schema endpoints are served by FastAPI but excluded from its paths
 | Geometry | POST | [`/api/v2/geometry/line-angles`](#route-api-v2-geometry-line-angles) | `geometry.line-angles` |
 | Geometry | POST | [`/api/v2/geometry/point-circle-distances`](#route-api-v2-geometry-point-circle-distances) | `geometry.point-circle-distances` |
 | Geometry | POST | [`/api/v2/geometry/circle-dimensions`](#route-api-v2-geometry-circle-dimensions) | `geometry.circle-dimensions` |
+| Geometry | POST | [`/api/v2/geometry/segment-distances`](#route-api-v2-geometry-segment-distances) | `geometry.segment-distances` |
 | Geometry | POST | [`/api/v2/geometry/length-conversions`](#route-api-v2-geometry-length-conversions) | `geometry.length-conversions` |
 | Features/calibration | POST | [`/api/v2/calibration-features/checkerboard-corners`](#route-api-v2-calibration-features-checkerboard-corners) | `calibration-features.checkerboard-corners` |
 | Features/calibration | POST | [`/api/v2/calibration-features/dot-grids`](#route-api-v2-calibration-features-dot-grids) | `calibration-features.dot-grids` |
@@ -683,6 +684,30 @@ Named output ports (for recipe bindings):
   "radius": "scalar",
   "diameter": "scalar",
   "sampled_diameter_spread": "scalar"
+}
+```
+
+Scheduling, errors and 200/202 behavior follow the shared guide.
+
+<a id="route-api-v2-geometry-segment-distances"></a>
+
+### POST `/api/v2/geometry/segment-distances`
+
+Measure the average distance between two segments.
+
+Calculation ID: `geometry.segment-distances`.
+
+Request: [SegmentDistanceRequest](#schema-segmentdistancerequest). Response: [OperationResponse_SegmentDistanceResult_](#schema-operationresponse-segmentdistanceresult).
+
+Named output ports (for recipe bindings):
+
+```json
+{
+  "value": "number",
+  "wedge": "scalar",
+  "tilt": "scalar",
+  "tangential_overlap": "scalar",
+  "distance_reverse": "scalar"
 }
 ```
 
@@ -2694,7 +2719,15 @@ Converted recipe plus V1 source provenance and migration summary.
 
 ### Line
 
-Normalized infinite a*x+b*y+c=0 line with optional measured endpoints.
+Normalized infinite a*x+b*y+c=0 line with optional endpoints.
+
+``start``/``end`` are the segment this line is drawn and reported with.  A
+fitted line inflates them by 10% of the sample span at each end so the drawing
+does not stop exactly on the outermost probe; ``start_measured``/``end_measured``
+carry the support the probes actually covered.  They are absent when the
+displayed endpoints already are the measured extent (a two-point segment), so a
+consumer must fall back to ``start``/``end`` — use ``measured_or_display()``
+rather than reading the fields directly.
 
 | Field | Type | Required | Default | Constraints / description |
 |---|---|---|---|---|
@@ -2707,6 +2740,8 @@ Normalized infinite a*x+b*y+c=0 line with optional measured endpoints.
 | `c` | number or null | no | `not declared` | — |
 | `start` | [Point](#schema-point) or null | no | `not declared` | — |
 | `end` | [Point](#schema-point) or null | no | `not declared` | — |
+| `start_measured` | [Point](#schema-point) or null | no | `not declared` | — |
+| `end_measured` | [Point](#schema-point) or null | no | `not declared` | — |
 
 <a id="schema-lineanglerequest"></a>
 
@@ -3417,6 +3452,22 @@ Physical board coordinate in the declared unit.
 | `state` | `"queued"`, `"running"`, `"cancelling"`, `"succeeded"`, `"failed"`, `"cancelled"`, `"timed_out"` | yes | `not declared` | — |
 | `trace_id` | string | yes | `not declared` | — |
 | `result` | [Scalar](#schema-scalar) or null | no | `not declared` | — |
+| `error` | [ErrorDetail](#schema-errordetail) or null | no | `not declared` | — |
+| `created_at` | string | yes | `not declared` | — |
+| `completed_at` | string or null | no | `not declared` | — |
+| `diagnostics` | object | no | `not declared` | — |
+
+<a id="schema-operationresponse-segmentdistanceresult"></a>
+
+### OperationResponse_SegmentDistanceResult_
+
+| Field | Type | Required | Default | Constraints / description |
+|---|---|---|---|---|
+| `operation_id` | string | yes | `not declared` | — |
+| `operation` | string | yes | `not declared` | — |
+| `state` | `"queued"`, `"running"`, `"cancelling"`, `"succeeded"`, `"failed"`, `"cancelled"`, `"timed_out"` | yes | `not declared` | — |
+| `trace_id` | string | yes | `not declared` | — |
+| `result` | [SegmentDistanceResult](#schema-segmentdistanceresult) or null | no | `not declared` | — |
 | `error` | [ErrorDetail](#schema-errordetail) or null | no | `not declared` | — |
 | `created_at` | string | yes | `not declared` | — |
 | `completed_at` | string or null | no | `not declared` | — |
@@ -4475,6 +4526,48 @@ Axis-aligned inspection search window, in full image pixels.
 | `width` | integer | yes | `not declared` | minimum: 1.0 |
 | `height` | integer | yes | `not declared` | minimum: 1.0 |
 
+<a id="schema-segmentdistancerequest"></a>
+
+### SegmentDistanceRequest
+
+| Field | Type | Required | Default | Constraints / description |
+|---|---|---|---|---|
+| `mode` | `"sync"`, `"async"` | no | `"sync"` | — |
+| `wait_ms` | integer | no | `10000` | minimum: 0.0; maximum: 60000.0 |
+| `timeout_ms` | integer | no | `60000` | minimum: 1.0; maximum: 3600000.0 |
+| `idempotency_key` | string or null | no | `not declared` | anyOf[0] minLength: 1; anyOf[0] maxLength: 200 |
+| `line_a` | [Line](#schema-line) | yes | `not declared` | — |
+| `line_b` | [Line](#schema-line) | yes | `not declared` | — |
+
+<a id="schema-segmentdistanceresult"></a>
+
+### SegmentDistanceResult
+
+Average distance between two segments, plus the diagnostics that qualify it.
+
+``value`` is the number a recipe binds; the remaining fields explain why it can
+be trusted: the datum the pair implied, its two opposite answers, the spread of
+the shorter segment's endpoints along the reference and how much the segments
+overlap tangentially.  A nominally parallel pair whose measured lines are not
+exactly parallel gets a defined value here instead of an infinite-line distance
+that would blow up with the tilt.
+
+| Field | Type | Required | Default | Constraints / description |
+|---|---|---|---|---|
+| `valid` | boolean | yes | `not declared` | — |
+| `reason` | string or null | no | `not declared` | — |
+| `frame` | string | no | `"source"` | minLength: 1 |
+| `unit` | string | no | `"px"` | minLength: 1 |
+| `value` | number or null | no | `not declared` | — |
+| `reference` | string or null | no | `not declared` | — |
+| `distance_forward` | [Scalar](#schema-scalar) or null | no | `not declared` | — |
+| `distance_reverse` | [Scalar](#schema-scalar) or null | no | `not declared` | — |
+| `swap_delta` | [Scalar](#schema-scalar) or null | no | `not declared` | — |
+| `wedge` | [Scalar](#schema-scalar) or null | no | `not declared` | — |
+| `tilt` | [Scalar](#schema-scalar) or null | no | `not declared` | — |
+| `tangential_overlap` | [Scalar](#schema-scalar) or null | no | `not declared` | — |
+| `warnings` | array of string | no | `not declared` | — |
+
 <a id="schema-similarityestimaterequest"></a>
 
 ### SimilarityEstimateRequest
@@ -4992,11 +5085,14 @@ NCC localization controls, angles clockwise and scales dimensionless.
 | `coarse_angle_step` | number | no | `5` | exclusiveMinimum: 0.0; maximum: 360.0 |
 | `coarse_scale_step` | number | no | `0.1` | exclusiveMinimum: 0.0; maximum: 10.0 |
 | `pyramid_levels` | integer | no | `0` | minimum: 0.0; maximum: 8.0 |
-| `pyramid_max_template_size` | integer | no | `400` | minimum: 8.0; maximum: 32768.0 |
+| `pyramid_max_template_size` | integer | no | `128` | minimum: 8.0; maximum: 32768.0 |
 | `fine_search_policy` | `"neighborhood"`, `"whole"` or null | no | `not declared` | — |
 | `fine_search_expand_px` | integer | no | `24` | minimum: 0.0; maximum: 4096.0 |
 | `fine_candidates` | integer or null | no | `not declared` | anyOf[0] minimum: 1.0; anyOf[0] maximum: 1000.0 |
 | `fine_angle_policy` | `"dense"`, `"hierarchical"` | no | `"dense"` | — |
+| `metric` | `"use_polarity"`, `"ignore_global_polarity"` | no | `"use_polarity"` | — |
+| `algorithm` | `"ncc"`, `"shape"` | no | `"ncc"` | — |
+| `min_contrast` | number | no | `0.0` | minimum: 0.0; maximum: 255.0 |
 
 <a id="schema-thresholdpreprocessing"></a>
 

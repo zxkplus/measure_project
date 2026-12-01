@@ -161,6 +161,95 @@ def test_geometry_composition_and_frame_checks(client):
     assert mismatch.json()['error']['code'] == 'geometry.frame_mismatch'
 
 
+def segment(a, b, c, start, end, measured=None):
+    """Observed line with optional separate measured endpoints."""
+    payload = {'valid': True, 'a': a, 'b': b, 'c': c,
+               'start': {'x': start[0], 'y': start[1]},
+               'end': {'x': end[0], 'y': end[1]}}
+    if measured is not None:
+        payload['start_measured'] = {'x': measured[0][0], 'y': measured[0][1]}
+        payload['end_measured'] = {'x': measured[1][0], 'y': measured[1][1]}
+    return payload
+
+
+def test_segment_distance_reports_the_parallel_span(client):
+    """A parallel pair answers with the constant gap and no warning."""
+    measured = result(client, '/geometry/segment-distances', {
+        'line_a': segment(0.0, 1.0, 0.0, (-5, 0), (105, 0), measured=((0, 0), (100, 0))),
+        'line_b': segment(0.0, 1.0, -10.0, (0, 10), (130, 10)),
+    })
+    assert measured['valid']
+    assert measured['value'] == pytest.approx(10.0)
+    assert measured['reference'] == 'line_b'
+    assert measured['wedge']['value'] == pytest.approx(0.0)
+    assert measured['tilt']['value'] == pytest.approx(0.0)
+    assert measured['tilt']['unit'] == 'deg'
+    assert measured['tangential_overlap']['value'] == pytest.approx(1.0)
+    assert measured['warnings'] == []
+
+
+def test_segment_distance_prefers_the_measured_extent(client):
+    """Drawn 144 > 130 but measured 120 < 130: the datum must be ``line_b``."""
+    payload = {
+        'line_a': segment(0.0, 1.0, 0.0, (-12, 0), (132, 0), measured=((0, 0), (120, 0))),
+        'line_b': segment(0.0, 1.0, -10.0, (0, 10), (130, 10)),
+    }
+    measured = result(client, '/geometry/segment-distances', payload)
+    assert measured['reference'] == 'line_b'
+    assert measured['value'] == pytest.approx(10.0)
+
+    # Without the measured pair the drawn segment wins, which is the mistake the
+    # measured endpoint fields exist to prevent.
+    payload['line_a'].pop('start_measured')
+    payload['line_a'].pop('end_measured')
+    assert result(client, '/geometry/segment-distances', payload)['reference'] == 'line_a'
+
+
+def test_segment_distance_needs_endpoints(client):
+    """An infinite line cannot answer a segment question."""
+    measured = result(client, '/geometry/segment-distances', {
+        'line_a': {'valid': True, 'a': 0.0, 'b': 1.0, 'c': 0.0},
+        'line_b': segment(0.0, 1.0, -10.0, (0, 10), (130, 10)),
+    })
+    assert not measured['valid']
+    assert measured['reason'] == 'missing_endpoints'
+    assert measured['value'] is None
+    assert measured['tilt'] is None
+
+
+def test_segment_distance_rejects_endpoints_off_the_line(client):
+    """Endpoints must satisfy their own line equation."""
+    measured = result(client, '/geometry/segment-distances', {
+        'line_a': segment(0.0, 1.0, 0.0, (0, 5), (100, 5)),
+        'line_b': segment(0.0, 1.0, -10.0, (0, 10), (130, 10)),
+    })
+    assert not measured['valid']
+    assert measured['reason'] == 'inconsistent_endpoint'
+
+
+def test_segment_distance_refuses_a_tilted_pair_but_still_reports_it(client):
+    """Beyond the shared tilt limit the quantity is no longer a distance."""
+    tilted = segment(-0.8660254037844387, 0.5, 0.0, (0, 0), (50, 86.60254037844386))
+    measured = result(client, '/geometry/segment-distances', {
+        'line_a': segment(0.0, 1.0, 0.0, (0, 0), (100, 0)),
+        'line_b': tilted,
+    })
+    assert not measured['valid']
+    assert measured['reason'] == 'not_parallel'
+    assert measured['value'] is None
+    assert measured['tilt']['value'] == pytest.approx(60.0)
+
+
+def test_segment_distance_rejects_mixed_frames(client):
+    """Frame disagreement is a caller error, not an invalid observation."""
+    response = client.post('/api/v2/geometry/segment-distances', json={
+        'line_a': dict(segment(0.0, 1.0, 0.0, (0, 0), (100, 0)), frame='unrelated'),
+        'line_b': segment(0.0, 1.0, -10.0, (0, 10), (130, 10)),
+    })
+    assert response.status_code == 422
+    assert response.json()['error']['code'] == 'geometry.frame_mismatch'
+
+
 def scalar(value, valid=True, unit='px'):
     return {'valid': valid, 'value': value, 'unit': unit}
 

@@ -68,10 +68,15 @@ It does not unpickle or reuse a GUI loader. GUI/core workflow object-metadata NP
 JSON manifest and returns `pickle_metadata_requires_safe_manifest` as a blocking diagnostic.
 
 Supported tools are `EdgePoint`, `EdgePair`, `FitLine`, `FitCircle`, `TemplateMatchPoint`,
-`TwoPointsLine`, `TwoPointsDistance`, `PointLineDistance`, `TwoLinesAngle` and
-`PointCircleDistance`. The GUI's `TwoLinesDistance` (average distance between two line
-segments) has no v2 counterpart yet and blocks readiness with `unsupported_tool` rather
-than being dropped from the recipe. Node IDs derive from unique type/label identities. Compositions use explicit
+`TwoPointsLine`, `TwoPointsDistance`, `PointLineDistance`, `TwoLinesAngle`,
+`TwoLinesDistance` and `PointCircleDistance`. A composed tool becomes an ordinary node with
+explicit typed inputs: `TwoPointsLine` maps to `geometry.two-point-lines`, and
+`TwoLinesDistance` (average distance between two line segments) maps to
+`geometry.segment-distances`, whose `value` port also feeds any downstream acceptance node. A
+manifest keeps a composed tool's dependencies positionally in `input_labels` and leaves
+`parameters` empty, so conversion maps them back to the named dependency parameters before the
+graph is wired; the older project shape that inlines them under `params` is accepted too. Node
+IDs derive from unique type/label identities. Compositions use explicit
 typed ports; `pair_A` and `pair_B` become `edge_a` and `edge_b`. Forward references resolve before
 topological execution. Label/display order never selects a provider. Duplicate/ambiguous labels,
 unknown types/parameters and malformed content block readiness.

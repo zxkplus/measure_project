@@ -1082,3 +1082,47 @@ def test_metric_rejects_an_unrelated_frame_and_accepts_the_actual_source_frame(
     width = measured["targets"][0]["nodes"][0]
     assert width["pixel_result"]["frame"] == source_frame
     assert width["physical_result"]["width"]["value"] == pytest.approx(2)
+
+
+def test_segment_distance_is_a_first_class_recipe_node(client):
+    """A composed GUI tool maps onto ordinary recipe nodes and typed ports."""
+    supplied = {
+        "id": "segment-gap",
+        "version": "1",
+        "nodes": [
+            {
+                "id": "top",
+                "operation": "geometry.lines:fit",
+                "parameters": {"points": [{"x": 0, "y": 0}, {"x": 100, "y": 0}]},
+            },
+            {
+                "id": "bottom",
+                "operation": "geometry.lines:fit",
+                "parameters": {"points": [{"x": 0, "y": 10}, {"x": 130, "y": 10}]},
+            },
+            {
+                "id": "gap",
+                "operation": "geometry.segment-distances",
+                "inputs": {
+                    "line_a": {"node": "top", "port": "line"},
+                    "line_b": {"node": "bottom", "port": "line"},
+                },
+            },
+            {
+                # The parallelity diagnostics are ordinary scalar ports, so an
+                # acceptance node can bound the wedge without a second call.
+                "id": "check",
+                "operation": "evaluations.ranges",
+                "parameters": {"minimum": 0, "maximum": 1},
+                "inputs": {"value": {"node": "gap", "port": "wedge"}},
+            },
+        ],
+        "required_outputs": [{"node": "gap", "port": "value"}],
+    }
+    validated = result(client, "/recipe-validations", {"recipe": supplied})
+    assert validated["valid"], validated
+    run = result(client, "/runs", {"recipe": supplied, "image": IMAGE})
+    nodes = {node["id"]: node["pixel_result"] for node in run["targets"][0]["nodes"]}
+    assert nodes["gap"]["value"] == pytest.approx(10.0)
+    assert nodes["gap"]["reference"] == "line_b"
+    assert nodes["check"]["evaluation_status"] == "pass"

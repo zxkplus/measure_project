@@ -9,7 +9,7 @@ stateless FastAPI v2 service, which its own README designates as the
 authoritative contract. The hand-written v1 reference in
 `../api_reference.md` does not describe these routes.
 
-Paths: **69** · Schemas: **243**
+Paths: **70** · Schemas: **246**
 
 ## Endpoints
 
@@ -45,6 +45,7 @@ Paths: **69** · Schemas: **243**
 | `POST` | `/api/v2/geometry/point-circle-distances` | `PointCircleRequest` | 200, 202, 400, 404, 409, 410, 422, 429, 500, 503 |
 | `POST` | `/api/v2/geometry/point-distances` | `TwoPointRequest` | 200, 202, 400, 404, 409, 410, 422, 429, 500, 503 |
 | `POST` | `/api/v2/geometry/point-line-distances` | `PointLineRequest` | 200, 202, 400, 404, 409, 410, 422, 429, 500, 503 |
+| `POST` | `/api/v2/geometry/segment-distances` | `SegmentDistanceRequest` | 200, 202, 400, 404, 409, 410, 422, 429, 500, 503 |
 | `POST` | `/api/v2/geometry/stereo-transforms` | `StereoTransformRequest` | 200, 202, 400, 404, 409, 410, 422, 429, 500, 503 |
 | `POST` | `/api/v2/geometry/transforms` | `GeometryTransformRequest` | 200, 202, 400, 404, 409, 410, 422, 429, 500, 503 |
 | `POST` | `/api/v2/geometry/two-point-lines` | `TwoPointRequest` | 200, 202, 400, 404, 409, 410, 422, 429, 500, 503 |
@@ -90,11 +91,11 @@ Paths: **69** · Schemas: **243**
 Every v2 request/response schema is defined by the service itself and
 documented in full in `docs/v2-api-reference.md` plus the raw
 `docs/v2-openapi.json`. Only the route index is rendered here — duplicating
-243 schemas into this skill would bury it and drift from his docs.
+246 schemas into this skill would bury it and drift from his docs.
 
 ## Schema index
 
-243 schemas; see `docs/v2-api-reference.md` for every field.
+246 schemas; see `docs/v2-api-reference.md` for every field.
 
 | Schema | Kind | Properties |
 |---|---|---|
@@ -185,7 +186,7 @@ documented in full in `docs/v2-api-reference.md` plus the raw
 | `LegacyV1ConversionResult` | object | 13 |
 | `LengthConversionRequest` | object | 8 |
 | `LengthConversionResult` | object | 5 |
-| `Line` | object | 9 |
+| `Line` | object | 11 |
 | `LineAngleRequest` | object | 6 |
 | `LineFitResult` | object | 7 |
 | `LineGeometry` | object | 4 |
@@ -233,6 +234,7 @@ documented in full in `docs/v2-api-reference.md` plus the raw
 | `OperationResponse_RunBatchResult_` | object | 9 |
 | `OperationResponse_RunResult_` | object | 9 |
 | `OperationResponse_Scalar_` | object | 9 |
+| `OperationResponse_SegmentDistanceResult_` | object | 9 |
 | `OperationResponse_SimilarityEstimateResult_` | object | 9 |
 | `OperationResponse_StereoResult_` | object | 9 |
 | `OperationResponse_StereoTransformResult_` | object | 9 |
@@ -301,6 +303,8 @@ documented in full in `docs/v2-api-reference.md` plus the raw
 | `ScalarParameters` | object | 4 |
 | `ScaleRequest` | object | 9 |
 | `SearchRegion` | object | 4 |
+| `SegmentDistanceRequest` | object | 6 |
+| `SegmentDistanceResult` | object | 13 |
 | `SimilarityEstimateRequest` | object | 13 |
 | `SimilarityEstimateResult` | object | 8 |
 | `SobelPreprocessing` | object | 2 |
@@ -333,7 +337,7 @@ documented in full in `docs/v2-api-reference.md` plus the raw
 | `TemplatePointLocalizationDiagnostics` | object | 5 |
 | `TemplatePointRequest` | object | 8 |
 | `TemplatePointResult` | object | 8 |
-| `TemplateSearch` | object | 21 |
+| `TemplateSearch` | object | 24 |
 | `ThresholdPreprocessing` | object | 3 |
 | `TwoPointRequest` | object | 6 |
 | `UndistortionRequest` | object | 10 |
