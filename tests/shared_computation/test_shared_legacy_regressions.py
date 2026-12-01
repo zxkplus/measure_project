@@ -166,3 +166,58 @@ def test_d06_bad_probe_is_rejected_or_isolated_from_independent_tools(check):
     else:
         assert all(isinstance(value, dict) and "valid" in value and "type" in value
                    for value in failed.measurements.values())
+
+
+def _segment_workflow_objects():
+    """Four edge probes on two crisp horizontal edges, plus the composed chain."""
+    from measure.measure_workflow import EdgePointObject, TwoLinesDistanceObject
+
+    probes = [("a1", 50.0, 40.0), ("a2", 50.0, 160.0),
+              ("b1", 120.0, 40.0), ("b2", 120.0, 160.0)]
+    chain = []
+    for label, row, col in probes:
+        chain.append(EdgePointObject(label=label, row=row, col=col,
+                                     angle=np.pi / 2.0, length1=8.0, length2=2.0,
+                                     transition="all", select="first"))
+    chain.append(TwoPointsLineObject("top", "a1", "a2"))
+    chain.append(TwoPointsLineObject("bottom", "b1", "b2"))
+    chain.append(TwoLinesDistanceObject("gap", "top", "bottom"))
+    return chain
+
+
+def test_two_lines_distance_agrees_between_the_workflow_and_the_multi_target_engine():
+    """One implementation, two dispatchers: the composed value must be identical.
+
+    ``MultiTargetWorkflow`` re-implements each composed formula beside
+    ``MeasurementWorkflow``.  A drift between them is invisible in either path's
+    own tests, and shows up only as "teaches fine, runs wrong" on the shop floor,
+    so the two are pinned against each other here.
+    """
+    image = np.zeros((200, 200), np.uint8)
+    image[50:120] = 255
+
+    workflow = MeasurementWorkflow()
+    for obj in _segment_workflow_objects():
+        workflow.add(obj)
+    expected = workflow.measure(image)["gap"]
+    assert expected.valid
+    assert expected.value == pytest.approx(70.0)
+
+    multi = MultiTargetWorkflow()
+    multi.alignment = NoneAlignment()
+    multi.teach_without_search(image, center=(100.0, 100.0), size=(200.0, 200.0))
+    for label, row, col in (("a1", 50.0, 40.0), ("a2", 50.0, 160.0),
+                            ("b1", 120.0, 40.0), ("b2", 120.0, 160.0)):
+        multi.add_measurement("EdgePoint", label, row=row, col=col,
+                              angle=np.pi / 2.0, length1=8.0, length2=2.0)
+    multi.add_measurement("TwoPointsLine", "top",
+                          point_a_label="a1", point_b_label="a2")
+    multi.add_measurement("TwoPointsLine", "bottom",
+                          point_a_label="b1", point_b_label="b2")
+    multi.add_measurement("TwoLinesDistance", "gap",
+                          line_a_label="top", line_b_label="bottom")
+    measured = multi.measure(image)[0].measurements["gap"]
+
+    assert measured["valid"] and measured["type"] == "distance"
+    assert measured["value"] == pytest.approx(expected.value, abs=1e-9)
+    assert measured["meta"]["tilt_deg"] == pytest.approx(expected.meta["tilt_deg"])

@@ -35,6 +35,7 @@ from measure.measure_workflow import (
     SimilarityTransform,
     TemplatePointObject,
     TwoLinesAngleObject,
+    TwoLinesDistanceObject,
     TwoPointsDistanceObject,
     TwoPointsLineObject,
 )
@@ -692,6 +693,139 @@ class TestComposedObjects:
         # Distance from (200,260) to circle center (200,200) = 60
         # Distance to circumference = |60 - 50| = 10
         assert abs(result.value - 10) < 0.1
+
+
+    @staticmethod
+    def _create_line_objects():
+        """Mock line results whose endpoints lie on their own coefficients."""
+        class MockLine(MeasureObject):
+            def __init__(self, label, a, b, c, start, end, valid=True):
+                super().__init__(label)
+                self.result = LineResult(label=label, a=a, b=b, c=c,
+                                         start_row=start[1], start_col=start[0],
+                                         end_row=end[1], end_col=end[0],
+                                         valid=valid)
+
+            def result_type(self):
+                return "line"
+
+            def measure(self, image):
+                return self.result
+
+            def to_dict(self):
+                return {"object_type": "MockLine"}
+
+            @classmethod
+            def from_dict(cls, label, data):
+                return cls(label, 0.0, 1.0, 0.0, (0.0, 0.0), (0.0, 1.0))
+
+        return MockLine
+
+    @staticmethod
+    def test_two_lines_distance_parallel_segments():
+        """Two parallel segments 10 px apart -> 10 px, no warnings."""
+        MockLine = TestComposedObjects._create_line_objects()
+        datum = MockLine("a", 0.0, 1.0, 0.0, (0.0, 0.0), (100.0, 0.0))
+        other = MockLine("b", 0.0, 1.0, -10.0, (20.0, 10.0), (60.0, 10.0))
+
+        dist = TwoLinesDistanceObject("d", "a", "b")
+        dist._input_objects = [datum, other]
+        result = dist.measure(np.zeros((1, 1)))
+
+        assert isinstance(result, DistanceResult)
+        assert result.valid
+        assert result.value == pytest.approx(10.0)
+        assert result.meta["reference"] == "line_a"
+        assert result.meta["tilt_deg"] == pytest.approx(0.0)
+        assert result.meta["warnings"] == []
+
+    @staticmethod
+    def test_two_lines_distance_is_independent_of_the_label_order():
+        """The longer segment is the datum, so swapping the inputs cannot change it."""
+        MockLine = TestComposedObjects._create_line_objects()
+        datum = MockLine("a", 0.0, 1.0, 0.0, (0.0, 0.0), (100.0, 0.0))
+        other = MockLine("b", 0.0, 1.0, -10.0, (20.0, 10.0), (60.0, 10.0))
+
+        forward = TwoLinesDistanceObject("d1", "a", "b")
+        forward._input_objects = [datum, other]
+        reverse = TwoLinesDistanceObject("d2", "b", "a")
+        reverse._input_objects = [other, datum]
+
+        assert (forward.measure(np.zeros((1, 1))).value
+                == pytest.approx(reverse.measure(np.zeros((1, 1))).value))
+
+    @staticmethod
+    def test_two_lines_distance_invalid_input_is_not_a_zero_distance():
+        """An invalid input must stay invalid, never report 0.0 as measured."""
+        MockLine = TestComposedObjects._create_line_objects()
+        datum = MockLine("a", 0.0, 1.0, 0.0, (0.0, 0.0), (100.0, 0.0))
+        broken = MockLine("b", 0.0, 1.0, -10.0, (20.0, 10.0), (60.0, 10.0), valid=False)
+
+        dist = TwoLinesDistanceObject("d", "a", "b")
+        dist._input_objects = [datum, broken]
+        result = dist.measure(np.zeros((1, 1)))
+
+        assert not result.valid
+        assert result.meta["reason"] == "invalid_input"
+
+    @staticmethod
+    def test_two_lines_distance_refuses_contradictory_endpoints():
+        """Endpoints that do not satisfy the coefficients are refused, not guessed."""
+        MockLine = TestComposedObjects._create_line_objects()
+        datum = MockLine("a", 0.0, 1.0, 0.0, (0.0, 0.0), (100.0, 0.0))
+        # col = 100, but the endpoints are written on the diagonal.
+        contradictory = MockLine("b", 1.0, 0.0, -100.0, (0.0, 0.0), (100.0, 100.0))
+
+        dist = TwoLinesDistanceObject("d", "a", "b")
+        dist._input_objects = [datum, contradictory]
+        result = dist.measure(np.zeros((1, 1)))
+
+        assert not result.valid
+        assert result.meta["reason"] == "contract.inconsistent_endpoint"
+
+    @staticmethod
+    def test_two_lines_distance_of_a_tilted_pair_reports_the_tilt():
+        """A 3 deg tilt about the measured midpoint keeps the value, exposes the tilt."""
+        MockLine = TestComposedObjects._create_line_objects()
+        angle = np.radians(3.0)
+        unit = (np.cos(angle), np.sin(angle))
+        half = 20.0
+        mid = (50.0, 10.0)
+        start = (mid[0] - half * unit[0], mid[1] - half * unit[1])
+        end = (mid[0] + half * unit[0], mid[1] + half * unit[1])
+        # Coefficients of the tilted line through the same two endpoints.
+        a, b = -unit[1], unit[0]
+        c = -(a * start[0] + b * start[1])
+
+        datum = MockLine("a", 0.0, 1.0, 0.0, (0.0, 0.0), (100.0, 0.0))
+        other = MockLine("b", a, b, c, start, end)
+
+        dist = TwoLinesDistanceObject("d", "a", "b")
+        dist._input_objects = [datum, other]
+        result = dist.measure(np.zeros((1, 1)))
+
+        assert result.valid and result.value == pytest.approx(10.0)
+        assert result.meta["tilt_deg"] == pytest.approx(3.0)
+        assert result.meta["wedge"] == pytest.approx(40.0 * np.sin(angle))
+
+
+    @staticmethod
+    def test_two_lines_distance_visualize_covers_both_datum_choices():
+        """The drawing follows ``meta["reference"]`` rather than a second rule."""
+        MockLine = TestComposedObjects._create_line_objects()
+        short = MockLine("a", 0.0, 1.0, 0.0, (10.0, 0.0), (60.0, 0.0))
+        long = MockLine("b", 0.0, 1.0, -10.0, (0.0, 10.0), (100.0, 10.0))
+        image = np.zeros((120, 140, 3), np.uint8)
+
+        # a is the shorter segment here, so the datum is b.
+        dist = TwoLinesDistanceObject("d", "a", "b")
+        dist._input_objects = [short, long]
+        result = dist.measure(image)
+        assert result.valid and result.meta["reference"] == "line_b"
+
+        drawn = dist.visualize(image)
+        assert drawn.shape == image.shape
+        assert drawn.any(), "the projection lines and label must be drawn"
 
 
 # ===========================================================================

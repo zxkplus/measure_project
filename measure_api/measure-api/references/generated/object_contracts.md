@@ -30,6 +30,8 @@ values are **labels**, not ids.
 | | | `line_label` | `line` |
 | `TwoLinesAngle` | angle | `line_a_label` | `line` |
 | | | `line_b_label` | `line` |
+| `TwoLinesDistance` | distance | `line_a_label` | `line` |
+| | | `line_b_label` | `line` |
 | `TwoPointsDistance` | distance | `point_a_label` | `circle`, `point` |
 | | | `point_b_label` | `circle`, `point` |
 | `TwoPointsLine` | line | `point_a_label` | `circle`, `point` |
@@ -62,5 +64,6 @@ endpoints and deliberately omits the centre.
 | `PointLineDistance` | `point_label`, `line_label` |
 | `TemplateMatchPoint` | `row`, `col`, `template_size`, `preprocessor_type`, `match_score_threshold`, `angle_range_half`, `angle_step`, `use_subpixel`, `decimate_exponent`, `coarse_template_side`, `algorithm`, `metric`, `min_verify_level` |
 | `TwoLinesAngle` | `line_a_label`, `line_b_label` |
+| `TwoLinesDistance` | `line_a_label`, `line_b_label` |
 | `TwoPointsDistance` | `point_a_label`, `point_b_label` |
 | `TwoPointsLine` | `point_a_label`, `point_b_label` |

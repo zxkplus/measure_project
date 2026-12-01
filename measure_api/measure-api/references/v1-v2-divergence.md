@@ -20,7 +20,7 @@ Framework | Flask + waitress | FastAPI + pydantic + uvicorn |
 Images | server-side absolute paths | upstream-owned `{root, path}` refs + sha256 |
 Modeling | ROI + tools live in a session, saved to disk | no session; `/template-builds` publishes artifacts |
 Orchestration | fixed pipeline inside `MultiTargetWorkflow` | caller composes ops; `recipes` gives a typed DAG |
-Object types | 10 in `measure/object_specs.py` | 55 registered operations across `families/*.py` |
+Object types | 11 in `measure/object_specs.py` | 55 registered operations across `families/*.py` |
 On-disk asset | `manifest.json` + `reference.npy` + `workflow.npz` (contract 3.0) | its own artifact sets; **does not read or write manifest assets** |
 
 The two are **not interchangeable**. A v1 project directory cannot be loaded by v2 and
@@ -177,6 +177,11 @@ HTTP 422 rather than being clamped.
 - Multi-target detection returning top-k instances from one call. v2's `/template-matches`
   returns matches but there is no equivalent single "detect then measure everything" call.
 - Manifest v3.0 model assets consumable by the GUI, v1, and the migration script.
+- `TwoLinesDistance` (average distance between two line segments, tolerant of a
+  small tilt). It has **no** v2 geometry operation, so a GUI model that uses it is
+  refused by `gui_conversion` with `unsupported_tool` instead of being silently
+  dropped. Adding `/geometry/segment-distances` is the follow-up if a v2 consumer
+  needs it; until then, do not port a model that depends on this composed type.
 
 Both sides compute `ellipticity` / `sampled_diameter_spread` with the same formula
 (`2 * (max_radius - min_radius)`); only v2 names it in a way that warns it is not true

@@ -18,7 +18,7 @@
 │   ├── measure_template.py     # Template‑based matching (TemplatePoint)
 │   ├── measure_workflow.py     # Orchestrated measurement workflow
 │   ├── multi_target_workflow.py # THE multi-target engine (only implementation)
-│   ├── object_specs.py         # Single registry for all 10 object types
+│   ├── object_specs.py         # Single registry for all 11 object types
 │   ├── alignment.py            # AlignmentStrategy: pluggable ROI locators
 │   ├── obb_source.py           # OBB detection primitives (no ML dependency)
 │   ├── rectify.py              # Pure geometry: crop_and_straighten, affine maps

@@ -27,6 +27,26 @@ def _result_dict_line_length(result: dict) -> float:
     return float(np.hypot(dr, dc))
 
 
+def _invalid_suffix(result: dict) -> str:
+    """Explain *why* a result is invalid, when the engine said so.
+
+    Without this the GUI printed a bare ``INVALID``, so a composed tool whose
+    two inputs pointed at the same point (``coincident_points``) looked like a
+    mystery instead of a configuration mistake.
+
+    Args:
+        result: One measurement result dict as mapped by the engine.
+
+    Returns:
+        ``" (reason)"`` for a known reason, otherwise an empty string.
+    """
+    meta = result.get("meta") or {}
+    reason = meta.get("reason") or result.get("reason")
+    if not reason:
+        return ""
+    return f" ({reason})"
+
+
 def _format_result_dict(label: str, result: dict,
                         scale_mm: Optional[float] = None) -> str:
     """Format a single measurement result dict for text display."""
@@ -34,7 +54,7 @@ def _format_result_dict(label: str, result: dict,
     valid = result.get("valid", False)
 
     if not valid:
-        return f"  {label}: [{rtype}] INVALID"
+        return f"  {label}: [{rtype}] INVALID{_invalid_suffix(result)}"
 
     if rtype == "point":
         return (
@@ -61,7 +81,15 @@ def _format_result_dict(label: str, result: dict,
             f"{r_str}"
         )
     elif rtype == "distance":
-        return f"  {label}: [{rtype}] {_fmt_length(result['value'], scale_mm)}"
+        text = f"  {label}: [{rtype}] {_fmt_length(result['value'], scale_mm)}"
+        # A composed segment distance carries the parallelity of its inputs; a
+        # bare number would hide that the value is an average over two lines that
+        # are not exactly parallel.  Old results have no meta and print unchanged.
+        meta = result.get("meta") or {}
+        if meta.get("tilt_deg") is not None:
+            text += (f" (tilt {float(meta['tilt_deg']):.2f}°,"
+                     f" Δ{float(meta.get('wedge', 0.0)):.2f}px)")
+        return text
     elif rtype == "angle":
         val = result.get("value_deg", result.get("value", 0))
         return f"  {label}: [{rtype}] {val:.2f}°"
@@ -74,7 +102,10 @@ def _format_geometric_result(label: str, result,
     """Format a GeometricResult for text display."""
     rtype = result.type
     if not result.valid:
-        return f"  {label}: [{rtype}] INVALID"
+        meta = getattr(result, "meta", None) or {}
+        reason = meta.get("reason") if isinstance(meta, dict) else None
+        suffix = f" ({reason})" if reason else ""
+        return f"  {label}: [{rtype}] INVALID{suffix}"
 
     if rtype == "point":
         return f"  {label}: [{rtype}] row={result.row:.2f}, col={result.col:.2f}"

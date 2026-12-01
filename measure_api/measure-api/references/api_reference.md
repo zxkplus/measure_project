@@ -217,6 +217,7 @@ The name is `PointLineDistance`, **not** `PointToLineDistance`.
 | `TwoPointsDistance` | distance | `point_a_label`, `point_b_label` | point, circle |
 | `TwoPointsLine` | line | `point_a_label`, `point_b_label` | point, circle |
 | `TwoLinesAngle` | angle | `line_a_label`, `line_b_label` | line |
+| `TwoLinesDistance` | distance | `line_a_label`, `line_b_label` | line |
 | `PointLineDistance` | distance | `point_label` | point, circle |
 | | | `line_label` | line |
 | `PointCircleDistance` | distance | `point_label` | point, circle |

@@ -18,6 +18,7 @@ Architecture:
         ├── TwoPointsDistanceObject  → Distance
         ├── PointLineDistanceObject  → Distance
         ├── TwoLinesAngleObject      → Angle
+        ├── TwoLinesDistanceObject   → Distance
         └── PointCircleDistanceObject→ Distance
 
 Usage:
@@ -67,6 +68,7 @@ from measure.geometry_ops import (
     point_circle_distance,
     point_distance,
     point_line_distance,
+    segment_distance,
 )
 from measure.measure1D import Halcon1DMeasure
 from measure.measure2D import CircleMeasureObject, LineMeasureObject
@@ -1925,6 +1927,124 @@ class TwoLinesAngleObject(MeasureObject):
         return vis
 
 
+class TwoLinesDistanceObject(MeasureObject):
+    """Average distance between two line segments that need not be parallel.
+
+    This is the composed counterpart of :class:`PointLineDistanceObject` for two
+    segments: the value is the mean perpendicular distance from the shorter
+    segment's endpoints to the longer segment's line.  It therefore reduces to the
+    constant distance between two parallel lines, but keeps a defined and stable
+    value when the measured edges are slightly tilted relative to each other --
+    the case that makes the infinite-line distance unusable.  ``meta`` carries the
+    parallelity diagnostics (``tilt_deg``, ``wedge``, ``tangential_overlap``,
+    ``warnings``) so an acceptance rule can judge the approximation instead of
+    trusting a bare number.  The geometry lives in
+    :func:`measure.geometry_ops.segment_distance`; this class only adapts results.
+    """
+
+    def __init__(self, label: str, line_a_label: str, line_b_label: str):
+        super().__init__(label)
+        self._input_labels = [line_a_label, line_b_label]
+
+    def result_type(self) -> str:
+        return "distance"
+
+    @staticmethod
+    def _as_segment(line: GeometricResult):
+        """Convert a Line result into a validated segment observation.
+
+        Raises:
+            ComputationContractError: When the result's endpoints contradict its
+                coefficients, or the coefficients are degenerate.
+        """
+        return LineValue(
+            (line.a, line.b, line.c),
+            start=(line.start_col, line.start_row),
+            end=(line.end_col, line.end_row),
+        )
+
+    def measure(self, image: np.ndarray) -> GeometricResult:
+        line_a = self.get_input_result(0)
+        line_b = self.get_input_result(1)
+        if not (line_a.valid and line_b.valid):
+            self.result = DistanceResult(
+                label=self.label, value=0.0, valid=False,
+                meta={"reason": "invalid_input"},
+            )
+            return self.result
+
+        try:
+            segment_a = observed(_ENGINE_SPACE, self._as_segment(line_a))
+            segment_b = observed(_ENGINE_SPACE, self._as_segment(line_b))
+        except ComputationContractError as error:
+            self.result = DistanceResult(
+                label=self.label, value=0.0, valid=False,
+                meta={"reason": error.code, "detail": error.message},
+            )
+            return self.result
+
+        shared = segment_distance(segment_a, segment_b)
+        meta = dict(shared.diagnostics)
+        if not shared.valid:
+            meta["reason"] = shared.reason
+        self.result = DistanceResult(
+            label=self.label,
+            value=float(shared.value) if shared.valid else 0.0,
+            valid=shared.valid,
+            meta=meta,
+        )
+        return self.result
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"object_type": "TwoLinesDistanceObject"}
+
+    @classmethod
+    def from_dict(cls, label: str, data: Dict[str, Any]) -> "TwoLinesDistanceObject":
+        obj = cls.__new__(cls)
+        MeasureObject.__init__(obj, label)
+        # _input_labels are restored separately by the workflow
+        return obj
+
+    def visualize(self, image: np.ndarray, **kwargs) -> np.ndarray:
+        vis = to_bgr(image)
+        if (
+            self.result is None
+            or not self.result.valid
+            or len(self._input_objects) < 2
+        ):
+            return vis
+        line_a = self._input_objects[0].result
+        line_b = self._input_objects[1].result
+        if line_a is None or line_b is None or not (line_a.valid and line_b.valid):
+            return vis
+
+        # ``meta["reference"]`` names the segment that was used as the datum, so
+        # the drawing never re-derives (and cannot disagree with) that choice.
+        reference_is_a = self.result.meta.get("reference", "line_a") == "line_a"
+        reference = line_a if reference_is_a else line_b
+        other = line_b if reference_is_a else line_a
+        a, b, c = reference.a, reference.b, reference.c
+        for row, col in ((other.start_row, other.start_col),
+                         (other.end_row, other.end_col)):
+            offset = a * col + b * row + c
+            foot = (col - a * offset, row - b * offset)
+            cv2.line(vis, (int(round(col)), int(round(row))),
+                     (int(round(foot[0])), int(round(foot[1]))),
+                     (0, 0, 0), thickness=3)
+            cv2.line(vis, (int(round(col)), int(round(row))),
+                     (int(round(foot[0])), int(round(foot[1]))),
+                     (0, 255, 255), thickness=2)
+        mid = ((other.start_col + other.end_col) / 2.0,
+               (other.start_row + other.end_row) / 2.0)
+        _draw_label(
+            vis,
+            f"{self.label} {self.result.value:.1f}px "
+            f"(tilt {self.result.meta.get('tilt_deg', 0.0):.2f}deg)",
+            mid, color=(0, 255, 255),
+        )
+        return vis
+
+
 class PointCircleDistanceObject(MeasureObject):
     """Shortest distance from a Point to the circumference of a Circle."""
 
@@ -2008,6 +2128,7 @@ _OBJECT_TYPE_REGISTRY: Dict[str, Type[MeasureObject]] = {
     "TwoPointsDistanceObject": TwoPointsDistanceObject,
     "PointLineDistanceObject": PointLineDistanceObject,
     "TwoLinesAngleObject": TwoLinesAngleObject,
+    "TwoLinesDistanceObject": TwoLinesDistanceObject,
     "PointCircleDistanceObject": PointCircleDistanceObject,
 }
 

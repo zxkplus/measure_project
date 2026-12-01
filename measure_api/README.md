@@ -178,6 +178,7 @@
  | `TwoPointsDistance` | 两点距离 | `point_a_label, point_b_label` |
  | `PointLineDistance` | 点到线的距离 | `point_label, line_label` |
  | `TwoLinesAngle` | 两线夹角 | `line_a_label, line_b_label` |
+| `TwoLinesDistance` | 两线（线段）平均距离 | `line_a_label, line_b_label` |
  | `PointCircleDistance` | 点到圆的距离 | `point_label, circle_label` |
  
  ## 配置

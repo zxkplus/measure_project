@@ -69,7 +69,9 @@ JSON manifest and returns `pickle_metadata_requires_safe_manifest` as a blocking
 
 Supported tools are `EdgePoint`, `EdgePair`, `FitLine`, `FitCircle`, `TemplateMatchPoint`,
 `TwoPointsLine`, `TwoPointsDistance`, `PointLineDistance`, `TwoLinesAngle` and
-`PointCircleDistance`. Node IDs derive from unique type/label identities. Compositions use explicit
+`PointCircleDistance`. The GUI's `TwoLinesDistance` (average distance between two line
+segments) has no v2 counterpart yet and blocks readiness with `unsupported_tool` rather
+than being dropped from the recipe. Node IDs derive from unique type/label identities. Compositions use explicit
 typed ports; `pair_A` and `pair_B` become `edge_a` and `edge_b`. Forward references resolve before
 topological execution. Label/display order never selects a provider. Duplicate/ambiguous labels,
 unknown types/parameters and malformed content block readiness.

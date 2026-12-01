@@ -16,6 +16,12 @@ from measure.object_specs import (
     primitive_types,
 )
 
+# Explicit re-exports: the v1 API and the doc generator import these from here,
+# while ``measure_gui`` imports them from ``measure.object_specs`` directly (it
+# must not depend on the HTTP layer).  One definition, two import paths.
+from measure.object_specs import TYPE_COMPATIBILITY as TYPE_COMPATIBILITY  # noqa: F401
+from measure.object_specs import accepts_result_type as accepts_result_type  # noqa: F401
+
 # ---------------------------------------------------------------------------
 # Measurement result types
 # ---------------------------------------------------------------------------
@@ -144,22 +150,10 @@ RESULT_TYPES: Dict[str, str] = {
     spec.object_type: spec.result_type for spec in OBJECT_SPECS.values()
 }
 
-# A circle is usable wherever a point is expected: ``CircleResult`` exposes
-# ``row``/``col`` as documented compatibility aliases for its centre, and both
-# the GUI dependency picker and the shipped models rely on that.  Keep this in
-# sync with measure.measure_workflow.CircleResult.
-TYPE_COMPATIBILITY: Dict[str, set] = {
-    "point": {"point", "circle"},
-    "line": {"line"},
-    "circle": {"circle"},
-    "distance": {"distance"},
-    "angle": {"angle"},
-}
-
-
-def accepts_result_type(expected: str, actual: str) -> bool:
-    """True when an object producing ``actual`` may feed an ``expected`` slot."""
-    return actual in TYPE_COMPATIBILITY.get(expected, {expected})
+# ``TYPE_COMPATIBILITY`` / ``accepts_result_type`` are imported above from
+# ``measure.object_specs``: the GUI dependency pickers need the same rule, and
+# this module is the HTTP layer that the GUI must not depend on.  Keeping one
+# definition is what makes "a line in a point slot" impossible in both places.
 
 
 def expected_input_types(composed_type: str) -> List[Tuple[str, str]]:

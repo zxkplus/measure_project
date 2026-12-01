@@ -170,13 +170,14 @@ requests.post(
 )
 ```
 
-All composed types (5 total):
+All composed types (6 total):
 
 | Composed Type | Description | Required Dependencies |
 |---|---|---|
 | `TwoPointsDistance` | Distance between two point results | point_a_label, point_b_label |
 | `TwoPointsLine` | Line through two point results | point_a_label, point_b_label |
 | `TwoLinesAngle` | Angle between two lines | line_a_label, line_b_label |
+| `TwoLinesDistance` | Average distance between two line segments (tilt-tolerant; invalid beyond 45 deg) | line_a_label, line_b_label |
 | `PointLineDistance` | Distance from a point to a line | point_label, line_label |
 | `PointCircleDistance` | Distance from a point to a circle center | point_label, circle_label |
 

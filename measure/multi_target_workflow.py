@@ -51,6 +51,7 @@ from measure.geometry_ops import (
     point_circle_distance,
     point_distance,
     point_line_distance,
+    segment_distance,
 )
 from measure.measure_workflow import (
     EdgePairObject,
@@ -967,6 +968,33 @@ class MultiTargetWorkflow:
                         cv2.line(vis, p1, p2, COMPOSED_COLOR, thickness=1,
                                  lineType=cv2.LINE_AA)
 
+            elif obj_type == "TwoLinesDistance":
+                # Draw what the number means: both endpoints of the measured
+                # (shorter) segment dropped onto the reference segment's line.
+                # ``meta["reference"]`` is the engine's own choice, so the
+                # drawing cannot disagree with the value.
+                measured = raw_results.get(d["label"])
+                l1 = raw_results.get(params.get("line_a_label", ""))
+                l2 = raw_results.get(params.get("line_b_label", ""))
+                if (measured is not None and getattr(measured, "valid", False)
+                        and l1 and l2 and l1.valid and l2.valid
+                        and hasattr(l1, "start_row") and hasattr(l2, "start_row")):
+                    reference_is_a = (
+                        getattr(measured, "meta", {}).get("reference", "line_a")
+                        == "line_a")
+                    reference, other = (l1, l2) if reference_is_a else (l2, l1)
+                    a, b, c = reference.a, reference.b, reference.c
+                    for row, col in ((other.start_row, other.start_col),
+                                     (other.end_row, other.end_col)):
+                        offset = a * col + b * row + c
+                        foot = (col - a * offset, row - b * offset)
+                        cv2.line(
+                            vis,
+                            (int(round(col)), int(round(row))),
+                            (int(round(foot[0])), int(round(foot[1]))),
+                            COMPOSED_COLOR, thickness=1, lineType=cv2.LINE_AA,
+                        )
+
         # Legend
         cv2.putText(
             vis, "Green=Valid  Red=Invalid  Blue=ROI  Yellow=Composed",
@@ -1753,6 +1781,39 @@ class MultiTargetWorkflow:
                         label=label,
                         value_rad=float(shared.value) if shared and shared.valid else 0.0,
                         valid=bool(shared and shared.valid))
+                    raw_results[label] = result
+
+                elif obj_type == "TwoLinesDistance":
+                    from measure.measure_workflow import DistanceResult
+                    l1 = raw_results.get(params["line_a_label"])
+                    l2 = raw_results.get(params["line_b_label"])
+                    shared = None
+                    contract_failure = None
+                    if (l1 and l2 and l1.valid and l2.valid and
+                            hasattr(l1, "start_row") and hasattr(l2, "start_row")):
+                        try:
+                            shared = segment_distance(
+                                observed(_ENGINE_SPACE, LineValue(
+                                    (l1.a, l1.b, l1.c),
+                                    start=(l1.start_col, l1.start_row),
+                                    end=(l1.end_col, l1.end_row))),
+                                observed(_ENGINE_SPACE, LineValue(
+                                    (l2.a, l2.b, l2.c),
+                                    start=(l2.start_col, l2.start_row),
+                                    end=(l2.end_col, l2.end_row))))
+                        except ComputationContractError as error:
+                            contract_failure = error.code
+                    meta = dict(shared.diagnostics) if shared is not None else {}
+                    if shared is None or not shared.valid:
+                        meta["reason"] = (
+                            contract_failure
+                            or (shared.reason if shared is not None else "invalid_input")
+                        )
+                    result = DistanceResult(
+                        label=label,
+                        value=float(shared.value) if shared and shared.valid else 0.0,
+                        valid=bool(shared and shared.valid),
+                        meta=meta)
                     raw_results[label] = result
 
                 elif obj_type == "PointCircleDistance":
@@ -2563,7 +2624,8 @@ def _map_result_to_original(result, M_inv: np.ndarray):
 
     if isinstance(result, PointResult):
         if not result.valid:
-            return {"type": "point", "label": result.label, "valid": False}
+            return {"type": "point", "label": result.label, "valid": False,
+                    "meta": dict(result.meta or {})}
         transformed = transform_geometry(observed(engine, (result.col, result.row)), mapping)
         if not transformed.valid:
             return _invalid("point", result.label, transformed.reason or "mapping_failed")
@@ -2579,7 +2641,8 @@ def _map_result_to_original(result, M_inv: np.ndarray):
 
     elif isinstance(result, LineResult):
         if not result.valid:
-            return {"type": "line", "label": result.label, "valid": False}
+            return {"type": "line", "label": result.label, "valid": False,
+                    "meta": dict(result.meta or {})}
         try:
             line_value = LineValue((result.a, result.b, result.c))
         except ComputationContractError as error:
@@ -2603,7 +2666,8 @@ def _map_result_to_original(result, M_inv: np.ndarray):
 
     elif isinstance(result, CircleResult):
         if not result.valid:
-            return {"type": "circle", "label": result.label, "valid": False}
+            return {"type": "circle", "label": result.label, "valid": False,
+                    "meta": dict(result.meta or {})}
         try:
             circle_value = CircleValue((result.center_col, result.center_row), result.radius)
         except ComputationContractError as error:
@@ -2627,6 +2691,9 @@ def _map_result_to_original(result, M_inv: np.ndarray):
             "label": result.label,
             "valid": result.valid,
             "value": result.value,
+            # Additive, like point/line/circle: a composed distance may describe
+            # *how* it was obtained (parallelity diagnostics for TwoLinesDistance).
+            "meta": dict(result.meta or {}),
         }
 
     else:  # AngleResult etc.

@@ -81,7 +81,7 @@ class TestObjectContractsMatchRegistry:
         assert set(OBJECT_SPECS) == {
             "EdgePair", "EdgePoint", "FitCircle", "FitLine", "TemplateMatchPoint",
             "PointCircleDistance", "PointLineDistance", "TwoLinesAngle",
-            "TwoPointsDistance", "TwoPointsLine",
+            "TwoLinesDistance", "TwoPointsDistance", "TwoPointsLine",
         }
 
     def test_defaults_are_rendered_for_every_optional_param(self) -> None:

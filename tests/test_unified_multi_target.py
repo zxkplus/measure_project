@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from measure.alignment import MultiPointAlignment, SingleBoxAlignment
+from measure.alignment import MultiPointAlignment, NoneAlignment, SingleBoxAlignment
 from measure.multi_target_workflow import MultiTargetWorkflow
 from measure.measure_workflow import (
     AngleResult,
@@ -455,3 +455,96 @@ class TestSummaryAndScale:
                 "ang": AngleResult(label="ang", value_rad=0.5, valid=True),
             },
         )
+
+
+# ---------------------------------------------------------------------------
+# Segment distance between two composed segments
+# ---------------------------------------------------------------------------
+
+
+class TestSegmentDistanceComposition:
+    """``TwoLinesDistance`` end to end: composed lines -> average distance."""
+
+    @staticmethod
+    def _taught_workflow():
+        """Search-free model over two crisp horizontal edges 70 px apart.
+
+        ``NoneAlignment`` keeps patch == image with an identity mapping, so the
+        taught coordinates are the image coordinates and the expected value is
+        exact -- no matching, no resampling, no tolerance games.
+        """
+        image = np.zeros((200, 200), np.uint8)
+        image[50:120] = 255
+        wf = MultiTargetWorkflow()
+        wf.alignment = NoneAlignment()
+        wf.teach_without_search(image, center=(100.0, 100.0),
+                                size=(200.0, 200.0), angle_deg=0.0)
+        for label, row, col in (("a1", 50.0, 40.0), ("a2", 50.0, 160.0),
+                                ("b1", 120.0, 40.0), ("b2", 120.0, 160.0)):
+            wf.add_measurement("EdgePoint", label, row=row, col=col,
+                               angle=np.pi / 2.0, length1=8.0, length2=2.0)
+        wf.add_measurement("TwoPointsLine", "top",
+                           point_a_label="a1", point_b_label="a2")
+        wf.add_measurement("TwoPointsLine", "bottom",
+                           point_a_label="b1", point_b_label="b2")
+        wf.add_measurement("TwoLinesDistance", "gap",
+                           line_a_label="top", line_b_label="bottom")
+        return wf, image
+
+    def test_measures_the_gap_between_two_composed_segments(self):
+        wf, image = self._taught_workflow()
+        results = wf.measure(image)
+
+        assert len(results) == 1 and results[0].valid
+        gap = results[0].measurements["gap"]
+        assert gap["type"] == "distance" and gap["valid"]
+        # The step edges sit between rows 49/50 and 119/120 -> 49.5 and 119.5.
+        assert gap["value"] == pytest.approx(70.0, abs=1e-6)
+
+    def test_the_distance_carries_its_parallelity_diagnostics(self):
+        wf, image = self._taught_workflow()
+        gap = wf.measure(image)[0].measurements["gap"]
+
+        meta = gap["meta"]
+        assert meta["reference"] == "line_a"
+        assert meta["tilt_deg"] == pytest.approx(0.0, abs=1e-9)
+        assert meta["wedge"] == pytest.approx(0.0, abs=1e-6)
+        assert meta["warnings"] == []
+        assert meta["tangential_overlap"] == pytest.approx(1.0)
+
+    def test_an_invalid_line_input_keeps_the_distance_invalid(self):
+        wf, image = self._taught_workflow()
+        # Remove one point feeding the top segment: that segment fails, and the
+        # composed distance must not fall back to 0.0 as if it had measured zero.
+        wf.remove_measurement("a2")
+
+        gap = wf.measure(image)[0].measurements["gap"]
+        assert gap["valid"] is False
+        assert gap["value"] == 0.0
+        assert gap["meta"]["reason"] == "invalid_input"
+
+    def test_a_degenerate_composition_says_why_it_is_invalid(self):
+        """``tmpl_1 + tmpl_1`` must not read as an engine fault.
+
+        A real model was saved with both point slots bound to the same template
+        point, which makes the segment degenerate.  The GUI showed a bare
+        ``INVALID``, so the operator could not tell a configuration mistake from
+        a matcher failure; the engine's reason has to survive into the summary.
+        """
+        wf, image = self._taught_workflow()
+        # The defect that shipped in a saved model: both slots on the same point.
+        wf.add_measurement("TwoPointsLine", "broken_line",
+                           point_a_label="a1", point_b_label="a1")
+
+        result = wf.measure(image)[0].measurements["broken_line"]
+        assert result["valid"] is False
+        assert result["meta"]["reason"] == "coincident_points"
+        assert "(coincident_points)" in wf.summary_text()
+
+    def test_summary_shows_the_tilt_of_a_segment_distance(self):
+        wf, image = self._taught_workflow()
+        wf.measure(image)
+
+        text = wf.summary_text()
+        assert "gap: [distance]" in text
+        assert "tilt" in text

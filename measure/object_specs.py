@@ -31,6 +31,7 @@ from measure.measure_workflow import (
     PointLineDistanceObject,
     TemplateMatchPointObject,
     TwoLinesAngleObject,
+    TwoLinesDistanceObject,
     TwoPointsDistanceObject,
     TwoPointsLineObject,
 )
@@ -155,6 +156,14 @@ def _make_two_lines_angle(label: str, **p) -> TwoLinesAngleObject:
     )
 
 
+def _make_two_lines_distance(label: str, **p) -> TwoLinesDistanceObject:
+    return TwoLinesDistanceObject(
+        label=label,
+        line_a_label=p["line_a_label"],
+        line_b_label=p["line_b_label"],
+    )
+
+
 def _make_point_circle_distance(label: str, **p) -> PointCircleDistanceObject:
     return PointCircleDistanceObject(
         label=label,
@@ -267,6 +276,10 @@ _SPECS: Tuple[ObjectSpec, ...] = (
         {}, (("line_a_label", "line"), ("line_b_label", "line")), "angle",
     ),
     ObjectSpec(
+        "TwoLinesDistance", _make_two_lines_distance, (),
+        {}, (("line_a_label", "line"), ("line_b_label", "line")), "distance",
+    ),
+    ObjectSpec(
         "PointCircleDistance", _make_point_circle_distance, (),
         {}, (("point_label", "point"), ("circle_label", "circle")), "distance",
     ),
@@ -324,3 +337,26 @@ def composed_deps() -> Dict[str, list]:
 def factory_table() -> Dict[str, Tuple[Callable[..., Any], Tuple[str, ...]]]:
     """``{type: (factory, param_keys)}`` (GUI ``_OBJECT_FACTORIES`` shape)."""
     return {t: (s.factory, s.param_keys) for t, s in OBJECT_SPECS.items()}
+
+
+#: Result types a composed dependency slot may consume.  A circle is usable
+#: wherever a point is expected: ``CircleResult`` exposes ``row`` / ``col`` as
+#: documented compatibility aliases for its centre, and both the GUI dependency
+#: picker and the shipped models rely on it.  Keep in sync with
+#: ``measure.measure_workflow.CircleResult``.
+#:
+#: Defined here rather than in ``measure_api.schemas`` because the GUI needs the
+#: same rule to filter its dependency pickers, and ``measure_gui`` must not import
+#: the HTTP layer.  ``measure_api.schemas`` re-exports both names.
+TYPE_COMPATIBILITY: Mapping[str, FrozenSet[str]] = {
+    "point": frozenset({"point", "circle"}),
+    "line": frozenset({"line"}),
+    "circle": frozenset({"circle"}),
+    "distance": frozenset({"distance"}),
+    "angle": frozenset({"angle"}),
+}
+
+
+def accepts_result_type(expected: str, actual: str) -> bool:
+    """True when a result of type ``actual`` may feed a slot expecting ``expected``."""
+    return actual in TYPE_COMPATIBILITY.get(expected, frozenset({expected}))

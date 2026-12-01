@@ -110,7 +110,7 @@ regenerate after changing the engine: `python scripts/gen_api_reference.py`.
 
 ## Common Pitfalls
 
-- **`object_type` must come from the registry — there are exactly 10.** Primitives: `FitCircle`, `FitLine`, `EdgePoint`, `EdgePair`, `TemplateMatchPoint`. Composed: `TwoPointsDistance`, `TwoPointsLine`, `TwoLinesAngle`, `PointLineDistance`, `PointCircleDistance`. Names like `FitEdge`, `FindCircle`, `FitRectangle`, `FindLine`, `PointToLineDistance` do **not** exist and return 400.
+- **`object_type` must come from the registry — there are exactly 11.** Primitives: `FitCircle`, `FitLine`, `EdgePoint`, `EdgePair`, `TemplateMatchPoint`. Composed: `TwoPointsDistance`, `TwoPointsLine`, `TwoLinesAngle`, `TwoLinesDistance`, `PointLineDistance`, `PointCircleDistance`. Names like `FitEdge`, `FindCircle`, `FitRectangle`, `FindLine`, `PointToLineDistance` do **not** exist and return 400.
 - **Wrong call order**: Must call `load_reference` → `set_template` → `add_measurements` → `measure`. The session phase tracks this — check with `GET /api/session/<sid>`. State-machine violations come back as **400**, not 409.
 - **Phase guards are checked *before* argument validation.** If you are in the wrong phase, a bad `object_type` will not be reported — you get the phase error instead. Fix the phase first, then re-check your payload.
 - **File paths on server**: All image paths are server-side file paths. The server reads them directly; you cannot upload images through the API.

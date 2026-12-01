@@ -106,6 +106,7 @@ from measure.measure_workflow import (
     TwoPointsDistanceObject,
     PointLineDistanceObject,
     TwoLinesAngleObject,
+    TwoLinesDistanceObject,
     PointCircleDistanceObject,
     GeometricResult,
     PointResult,

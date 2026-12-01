@@ -44,7 +44,11 @@ from .project_manager import ProjectManager
 from .preprocessor_preview import PreprocessorPreviewDialog
 from .result_panel import ResultPanel
 from .template_view import TemplateTool, TemplateView
-from .tool_panel import ToolPanel
+from .tool_panel import (
+    COMPOSED_TITLES,
+    ToolPanel,
+    composable_candidates,
+)
 from measure.measure_template import check_support_fits_search_area
 from measure.rectify import crop_and_straighten
 
@@ -1594,7 +1598,10 @@ class MeasureApp:
                 break
 
         if tool is None:
-            messagebox.showwarning("提示", f"未找到工具: {label}")
+            # Composed measurements live only in the workflow (they draw nothing
+            # on the reference image), so editing one has to go through the same
+            # dependency picker used to create it.
+            self._edit_composed_measurement(label)
             return
 
         obj_type = tool["object_type"]
@@ -1674,6 +1681,56 @@ class MeasureApp:
         self.tool_panel.add_tool_to_list(label, obj_type)
 
         self._status_text.set(f"已添加组合测量: {label} ({obj_type})")
+
+    def _edit_composed_measurement(self, label: str):
+        """Edit a composed measurement's input labels.
+
+        A composed tool has no geometry on the reference image, so the generic
+        edit path cannot find it.  Reopening the dependency picker (pre-filled,
+        with the same type filter as creation) is the only way to fix a wrong
+        input without deleting and re-adding the tool.
+        """
+        if self._workflow is None:
+            messagebox.showwarning("提示", f"未找到工具: {label}")
+            return
+
+        from measure.object_specs import OBJECT_SPECS
+
+        definition = next(
+            (d for d in self._workflow.measurement_defs if d["label"] == label),
+            None,
+        )
+        spec = OBJECT_SPECS.get(definition["object_type"]) if definition else None
+        if definition is None or spec is None or not spec.is_composed:
+            messagebox.showwarning("提示", f"未找到工具: {label}")
+            return
+
+        entries = [
+            (d["label"], d["object_type"])
+            for d in self._workflow.measurement_defs
+            if d["label"] != label
+        ]
+        candidates = composable_candidates(entries, list(spec.deps))
+        if any(not slot for slot in candidates):
+            messagebox.showwarning("提示", "当前没有满足该组合测量输入类型的工具。")
+            return
+
+        from .dialogs import ComposedMeasureDialog
+
+        title = COMPOSED_TITLES.get(
+            spec.object_type, {}).get("dialog", spec.object_type)
+        result = ComposedMeasureDialog.ask(
+            self.root,
+            title=title,
+            input_labels=candidates,
+            param_keys=list(spec.dep_param_names),
+            params=dict(definition["params"]),
+        )
+        if not result:
+            return
+
+        self._workflow.update_measurement(label, **result)
+        self._status_text.set(f"已更新组合测量: {label}")
 
     # ------------------------------------------------------------------
     # Parameter change callbacks

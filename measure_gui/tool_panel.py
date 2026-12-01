@@ -42,6 +42,78 @@ from measure.preview import (
     default_configs,
     describe_config,
 )
+from measure.object_specs import OBJECT_SPECS, accepts_result_type, get_spec
+
+#: Human wording for a dependency slot's expected result type, used only when a
+#: slot has no candidates at all.
+_DEPENDENCY_HINTS = {
+    "point": "点（边点 / 边对端点 / 模板匹配点 / 圆心）",
+    "line": "线段（拟合直线 / 两点线段）",
+    "circle": "圆",
+    "distance": "距离",
+    "angle": "角度",
+}
+
+#: Composed measurements offered in the panel, in display order.  Two-point
+#: entries come first, then the line pair, then the mixed pairs; ``TwoPointsLine``
+#: sits next to ``TwoLinesDistance`` on purpose (a measured segment is what gives
+#: the distance its physical endpoints).
+COMPOSED_ORDER = (
+    "TwoPointsDistance",
+    "TwoPointsLine",
+    "TwoLinesAngle",
+    "TwoLinesDistance",
+    "PointLineDistance",
+    "PointCircleDistance",
+)
+
+#: ``{"button": 面板文字, "dialog": 对话框标题}`` per composed type.
+COMPOSED_TITLES = {
+    "TwoPointsDistance": {"button": "两点距离", "dialog": "两点距离"},
+    "TwoPointsLine": {"button": "两点线段", "dialog": "两点构造线段"},
+    "TwoLinesAngle": {"button": "两线夹角", "dialog": "两线夹角"},
+    "TwoLinesDistance": {"button": "线段距离", "dialog": "线段平均距离"},
+    "PointLineDistance": {"button": "点线距离", "dialog": "点线距离"},
+    "PointCircleDistance": {"button": "点圆距离", "dialog": "点圆距离"},
+}
+
+
+def composable_candidates(entries, deps) -> List[List[str]]:
+    """Labels acceptable for each dependency slot of a composed measurement.
+
+    The GUI used to offer every label for every slot, so a line could be picked
+    where a point was expected and the mismatch only surfaced at run time, inside
+    the engine's per-tool exception handler.  Filtering here makes the picker
+    honest: only labels whose result type the slot accepts are offered.
+
+    Args:
+        entries: ``[(label, object_type), ...]`` as shown in the tool list.
+        deps: ``[(param_name, expected_result_type), ...]`` in dependency order.
+
+    Returns:
+        One list of labels per dependency slot, in ``deps`` order.  A slot may be
+        empty when no tool produces a compatible result.
+
+    Notes:
+        An ``EdgePair`` publishes its two detected edges as ``"<label>_A"`` /
+        ``"<label>_B"``; the bare label is not a resolvable point, so it is
+        replaced by those two virtual endpoints (point slots only).
+    """
+    available = []
+    for label, object_type in entries:
+        if object_type == "EdgePair":
+            available.append((label + "_A", "point"))
+            available.append((label + "_B", "point"))
+            continue
+        spec = OBJECT_SPECS.get(object_type)
+        if spec is None:
+            continue
+        available.append((label, spec.result_type))
+    return [
+        [label for label, result_type in available
+         if accepts_result_type(expected_type, result_type)]
+        for _, expected_type in deps
+    ]
 
 
 class ToolPanel(ttk.Frame):
@@ -515,26 +587,13 @@ class ToolPanel(ttk.Frame):
         comp_frame = ttk.LabelFrame(f, text="组合测量", padding=5)
         comp_frame.pack(fill=tk.X, padx=4, pady=2)
 
-        ttk.Button(comp_frame, text="＋两点距离",
-                   command=lambda: self._add_composed("TwoPointsDistance",
-                                                      "两点距离",
-                                                      ["point_a_label", "point_b_label"]),
-                   width=14).pack(fill=tk.X, **pad)
-        ttk.Button(comp_frame, text="＋两线夹角",
-                   command=lambda: self._add_composed("TwoLinesAngle",
-                                                      "两线夹角",
-                                                      ["line_a_label", "line_b_label"]),
-                   width=14).pack(fill=tk.X, **pad)
-        ttk.Button(comp_frame, text="＋点线距离",
-                   command=lambda: self._add_composed("PointLineDistance",
-                                                      "点线距离",
-                                                      ["point_label", "line_label"]),
-                   width=14).pack(fill=tk.X, **pad)
-        ttk.Button(comp_frame, text="＋点圆距离",
-                   command=lambda: self._add_composed("PointCircleDistance",
-                                                      "点圆距离",
-                                                      ["point_label", "circle_label"]),
-                   width=14).pack(fill=tk.X, **pad)
+        for object_type in COMPOSED_ORDER:
+            ttk.Button(
+                comp_frame,
+                text="＋" + COMPOSED_TITLES[object_type]["button"],
+                command=lambda t=object_type: self._add_composed(
+                    t, COMPOSED_TITLES[t]["dialog"]),
+                width=14).pack(fill=tk.X, **pad)
 
         # --- Execute ---
         exec_frame = ttk.Frame(f, padding=5)
@@ -1237,29 +1296,37 @@ class ToolPanel(ttk.Frame):
             if nxt:
                 self._tool_tree.move(label, "", self._tool_tree.index(nxt) + 1)
 
-    def _add_composed(self, obj_type: str, title: str, param_keys: list):
-        """Show dialog to add a composed measurement."""
+    def _add_composed(self, obj_type: str, title: str):
+        """Show the dependency picker for a composed measurement.
+
+        The slot names come from the registry (``spec.dep_param_names``), so the
+        dialog cannot drift from the object the workflow will build.
+        """
         if not self._template_created:
             messagebox.showwarning("提示", "请先创建模板")
             return
 
-        # Get available labels from the tree
-        available_labels = list(self._tool_tree.get_children())
-
-        # EdgePair: only show virtual endpoints _A, _B (not center)
-        expanded_labels = []
-        for label in available_labels:
+        entries = []
+        for label in self._tool_tree.get_children():
             values = self._tool_tree.item(label, "values")
-            if len(values) > 2 and values[2] == "EdgePair":
-                expanded_labels.append(label + "_A")
-                expanded_labels.append(label + "_B")
-            else:
-                expanded_labels.append(label)
+            object_type = values[2] if len(values) > 2 else ""
+            entries.append((label, object_type))
 
+        spec = get_spec(obj_type)
+        candidates = composable_candidates(entries, list(spec.deps))
+        for (dep_param, expected_type), slot in zip(spec.deps, candidates):
+            if not slot:
+                messagebox.showwarning(
+                    "提示",
+                    f"没有可用作「{_DEPENDENCY_HINTS.get(expected_type, expected_type)}」"
+                    "的测量结果。\n"
+                    f"请先添加对应的测量工具（当前需要填写 {dep_param}）。",
+                )
+                return
 
         result = ComposedMeasureDialog.ask(
-            self, title=title, input_labels=expanded_labels,
-            param_keys=param_keys,
+            self, title=title, input_labels=candidates,
+            param_keys=list(spec.dep_param_names),
         )
 
         if result:

@@ -12,7 +12,7 @@ while algorithm parameters are edited here.
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Any, Callable, Dict, Optional
 
 import numpy as np
@@ -218,13 +218,43 @@ class FitCircleDialog(BaseParamDialog):
         self._add_buttons(main, row + 1)
 
 
+#: Display names for the composed measurement's dependency slots.  Showing the
+#: raw parameter key ("line_a_label:") made the operator translate engine
+#: vocabulary; the key is still the dict key handed to the workflow.
+_DEPENDENCY_LABELS = {
+    "point_a_label": "点 A",
+    "point_b_label": "点 B",
+    "point_label": "点",
+    "line_a_label": "线段 A",
+    "line_b_label": "线段 B",
+    "line_label": "线段",
+    "circle_label": "圆",
+}
+
+
 class ComposedMeasureDialog(BaseParamDialog):
     """Dialog for composed measurement (distance, angle) — just label selection."""
 
-    def __init__(self, parent, title: str, input_labels: list,
+    def __init__(self, parent, title: str, input_labels,
                  param_keys: list, params=None):
-        self._input_labels = input_labels
-        self._param_keys = param_keys
+        """Build the label picker.
+
+        Args:
+            parent: Tk parent widget.
+            title: Dialog title.
+            input_labels: Either one flat label list shared by every field
+                (legacy shape) or one list per field, in ``param_keys`` order.
+                Per-field lists are what keeps a line out of a point slot.
+            param_keys: Dependency parameter names, in dependency order.
+            params: Existing values to preselect (edit mode).
+        """
+        self._param_keys = list(param_keys)
+        # Normalize to one candidate list per field.  The legacy flat shape is
+        # still accepted so an out-of-tree caller cannot break on the change.
+        if input_labels and all(isinstance(item, str) for item in input_labels):
+            self._input_labels = [list(input_labels) for _ in self._param_keys]
+        else:
+            self._input_labels = [list(items) for items in input_labels]
         super().__init__(parent, title, params)
 
     def _build_ui(self):
@@ -232,16 +262,58 @@ class ComposedMeasureDialog(BaseParamDialog):
         main.pack(fill=tk.BOTH, expand=True)
 
         row = 0
-        for i, key in enumerate(self._param_keys):
-            ttk.Label(main, text=f"{key}:").grid(row=row, column=0, sticky=tk.W, padx=5, pady=2)
-            var = tk.StringVar(value=self._params.get(key, ""))
-            combo = ttk.Combobox(main, textvariable=var, values=self._input_labels,
+        preselected = set()
+        for index, key in enumerate(self._param_keys):
+            candidates = (
+                self._input_labels[index]
+                if index < len(self._input_labels) else []
+            )
+            label = _DEPENDENCY_LABELS.get(key, key)
+            ttk.Label(main, text=f"{label}:").grid(
+                row=row, column=0, sticky=tk.W, padx=5, pady=2)
+            current = self._params.get(key, "")
+            if not current and candidates:
+                # Preselect something usable instead of an empty readonly
+                # combobox -- but never the same result twice.  Defaulting both
+                # slots of "two-point line" to the same point silently produced a
+                # degenerate segment (``coincident_points``) that looked like an
+                # engine fault rather than a dialog default.
+                current = next(
+                    (c for c in candidates if c not in preselected),
+                    candidates[0],
+                )
+            preselected.add(current)
+            var = tk.StringVar(value=current)
+            combo = ttk.Combobox(main, textvariable=var, values=candidates,
                                 state="readonly", width=20)
             combo.grid(row=row, column=1, sticky=tk.W, padx=5, pady=2)
             self._vars[key] = var
             row += 1
 
         self._add_buttons(main, row + 1)
+
+    def _on_ok(self):
+        """Refuse to close while a slot is unset or two slots share one result."""
+        missing = [key for key in self._param_keys if not self._vars[key].get()]
+        if missing:
+            messagebox.showwarning(
+                "提示",
+                "请为每个输入选择测量结果：\n"
+                + "\n".join(_DEPENDENCY_LABELS.get(key, key) for key in missing),
+            )
+            return
+        chosen = [self._vars[key].get() for key in self._param_keys]
+        if len(set(chosen)) != len(chosen):
+            # Two inputs bound to the same measurement is never the intent for
+            # the composed types offered here, and the engine can only answer
+            # with a degenerate result (zero-length line, zero distance).
+            messagebox.showwarning(
+                "提示",
+                "每个输入必须选择不同的测量结果。\n"
+                "同一个测量结果不能同时填入两个输入。",
+            )
+            return
+        super()._on_ok()
 
 
 class TemplateMatchPointDialog(BaseParamDialog):
