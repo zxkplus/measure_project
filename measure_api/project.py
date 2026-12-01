@@ -943,23 +943,29 @@ class MeasureProject:
         Find composed measurements that depend on ``label`` and
         mark/remove them.
         """
-        cascaded = []
-        to_remove = []
-        for i, d in enumerate(self._composed_defs):
-            expected_deps = COMPOSED_DEPS.get(d["composed_type"], [])
-            for key in expected_deps:
-                if d["deps"].get(key) == label:
-                    cascaded.append({
-                        "label": d["label"],
-                        "reason": f"depends on {label} via {key}",
-                        "action": "removed",
-                    })
-                    to_remove.append(i)
-                    break
+        cascaded: List[Dict[str, Any]] = []
+        queue = [label]
+        while queue:
+            current = queue.pop(0)
+            to_remove = []
+            for i, d in enumerate(self._composed_defs):
+                expected_deps = COMPOSED_DEPS.get(d["composed_type"], [])
+                for key in expected_deps:
+                    if d["deps"].get(key) == current:
+                        cascaded.append({
+                            "label": d["label"],
+                            "reason": f"depends on {current} via {key}",
+                            "action": "removed",
+                        })
+                        to_remove.append((i, d["label"]))
+                        break
 
-        # Remove in reverse order
-        for i in reversed(to_remove):
-            self._composed_defs.pop(i)
+            # Remove in reverse order, then let their own dependents fall: a
+            # composed measurement may now feed another composed one, so a single
+            # pass would leave a dangling reference behind.
+            for i, removed_label in sorted(to_remove, reverse=True):
+                self._composed_defs.pop(i)
+                queue.append(removed_label)
 
         return cascaded
 
@@ -1064,8 +1070,26 @@ class MeasureProject:
         # would happily accept.
         dep_labels = set(deps.values())
         built_pairs = set()  # parent labels already added under their own name
+        emitted: set = set()  # labels already registered in the temp workflow
 
-        for dep_label in sorted(dep_labels):
+        def emit(dep_label: str, chain: Tuple[str, ...] = ()) -> bool:
+            """Register one dependency and, when composed, its whole input chain.
+
+            A dependency may itself be composed (a segment built from two points
+            feeding a point-to-line distance), so the inputs have to be walked
+            recursively before the composed object can be added.  Registration
+            order is free: ``MeasurementWorkflow.resolve`` topologically sorts what
+            it was given.  ``chain`` carries the labels currently being expanded so
+            a malformed project cannot recurse forever.
+
+            Returns:
+                True when every needed object is now registered.
+            """
+            if dep_label in emitted:
+                return True
+            if dep_label in chain:
+                return False
+
             defn = next(
                 (d for d in self._measurement_defs if d["label"] == dep_label),
                 None,
@@ -1080,7 +1104,23 @@ class MeasureProject:
                     temp_wf.add(_EndpointProxy(obj))
                 else:
                     temp_wf.add(obj)
-                continue
+                emitted.add(dep_label)
+                return True
+
+            composed = next(
+                (d for d in self._composed_defs if d["label"] == dep_label),
+                None,
+            )
+            if composed is not None:
+                for key in COMPOSED_DEPS.get(composed["composed_type"], []):
+                    child = composed["deps"].get(key)
+                    if child is None or not emit(child, chain + (dep_label,)):
+                        return False
+                temp_wf.add(self._build_measurement_object(
+                    composed["composed_type"], composed["label"], composed["deps"],
+                ))
+                emitted.add(dep_label)
+                return True
 
             if dep_label.endswith(("_A", "_B")):
                 base = dep_label[:-2]
@@ -1099,14 +1139,19 @@ class MeasureProject:
                     temp_wf.add(_VirtualEndpointObject(
                         dep_label, base, suffix=dep_label[-1],
                     ))
-                    continue
+                    emitted.add(dep_label)
+                    return True
 
-            return {
-                "label": label,
-                "valid": False,
-                "result": {"valid": False},
-                "error": f"Dependency '{dep_label}' not found",
-            }
+            return False
+
+        for dep_label in sorted(dep_labels):
+            if not emit(dep_label):
+                return {
+                    "label": label,
+                    "valid": False,
+                    "result": {"valid": False},
+                    "error": f"Dependency '{dep_label}' not found",
+                }
 
         # Add the composed object
         factory_tuple = _OBJECT_FACTORIES.get(composed_type)
@@ -1441,6 +1486,10 @@ class MeasureProject:
         Mirrors the engine's own label handling:
 
         * a registered primitive yields its spec's result type;
+        * a composed measurement yields its spec's result type too: the engine
+          executes composed tools in dependency order, so a segment built from two
+          points is a legitimate input for the point-to-line distance.  Resolution
+          still only sees labels defined *so far*, so a cycle cannot be created;
         * an ``EdgePair`` exposes its two detected edges as virtual endpoints
           named ``"<label>_A"`` / ``"<label>_B"``, which point slots may use;
         * a **valid** ``EdgePair`` publishes *only* those two endpoints — the bare
@@ -1459,6 +1508,9 @@ class MeasureProject:
                 if d["object_type"] == "EdgePair":
                     return None
                 return RESULT_TYPES.get(d["object_type"])
+        for d in self._composed_defs:
+            if d["label"] == dep_label:
+                return RESULT_TYPES.get(d["composed_type"])
         return None
 
     def _resolve_path(self, path: str) -> str:

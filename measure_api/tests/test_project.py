@@ -532,22 +532,102 @@ def test_composed_endpoint_test_resolves_parent_pair(ready_project):
     assert "not found" not in json.dumps(r)
 
 
-def test_composed_rejects_other_composed_as_dependency(ready_project):
-    """Dependency labels resolve against primitives only."""
-    ready_project.add_measurement("FitCircle", "c1", {
-        "center": (100, 100), "radius": 60,
-        "measure_length1": 30, "measure_length2": 10,
-    })
-    ready_project.add_measurement("FitCircle", "c2", {
-        "center": (100, 100), "radius": 40,
-        "measure_length1": 20, "measure_length2": 10,
-    })
-    ready_project.add_composed(
-        "TwoPointsDistance", "d1",
-        {"point_a_label": "c1", "point_b_label": "c2"},
+def test_composed_accepts_another_composed_as_dependency(ready_project):
+    """A segment built from two points is a valid line input for a point distance."""
+    for label, row, col, angle in (
+        ("e_top", 20.0, 80.0, np.pi / 2),
+        ("e_bottom", 140.0, 80.0, np.pi / 2),
+        ("e_left", 80.0, 20.0, 0.0),
+    ):
+        ready_project.add_measurement("EdgePoint", label, {
+            "row": row, "col": col, "angle": angle,
+            "length1": 10.0, "length2": 2.0, "sigma": 1.0, "threshold": 10.0,
+        })
+    segment = ready_project.add_composed(
+        "TwoPointsLine", "seg",
+        {"point_a_label": "e_top", "point_b_label": "e_bottom"},
     )
-    with pytest.raises(ValueError, match="not found"):
+    assert segment["valid"] is True
+
+    gap = ready_project.add_composed(
+        "PointLineDistance", "gap",
+        {"point_label": "e_left", "line_label": "seg"},
+    )
+    assert "error" not in gap
+    assert gap["valid"] is True
+    assert gap["result"]["value"] == pytest.approx(59.75, abs=0.5)
+    assert gap["dependencies"] == {"point_label": "e_left", "line_label": "seg"}
+
+
+def test_composed_dependency_still_has_to_produce_the_right_type(ready_project):
+    """Resolution now sees composed labels, so the type check must too."""
+    for label, row, col, angle in (
+        ("e_top", 20.0, 80.0, np.pi / 2),
+        ("e_bottom", 140.0, 80.0, np.pi / 2),
+        ("e_left", 80.0, 20.0, 0.0),
+    ):
+        ready_project.add_measurement("EdgePoint", label, {
+            "row": row, "col": col, "angle": angle,
+            "length1": 10.0, "length2": 2.0, "sigma": 1.0, "threshold": 10.0,
+        })
+    ready_project.add_composed(
+        "TwoPointsLine", "seg",
+        {"point_a_label": "e_top", "point_b_label": "e_bottom"},
+    )
+    with pytest.raises(ValueError, match="requires 'line'"):
         ready_project.add_composed(
-            "TwoPointsDistance", "d2",
-            {"point_a_label": "d1", "point_b_label": "c1"},
+            "PointLineDistance", "bad",
+            {"point_label": "e_left", "line_label": "e_top"},
         )
+
+
+def test_removing_a_primitive_cascades_through_the_composed_chain(ready_project):
+    """A composed tool feeding another composed tool must fall with its input."""
+    for label, row, col, angle in (
+        ("e_top", 20.0, 80.0, np.pi / 2),
+        ("e_bottom", 140.0, 80.0, np.pi / 2),
+        ("e_left", 80.0, 20.0, 0.0),
+    ):
+        ready_project.add_measurement("EdgePoint", label, {
+            "row": row, "col": col, "angle": angle,
+            "length1": 10.0, "length2": 2.0, "sigma": 1.0, "threshold": 10.0,
+        })
+    ready_project.add_composed(
+        "TwoPointsLine", "seg",
+        {"point_a_label": "e_top", "point_b_label": "e_bottom"},
+    )
+    ready_project.add_composed(
+        "PointLineDistance", "gap",
+        {"point_label": "e_left", "line_label": "seg"},
+    )
+
+    response = ready_project.remove_measurement("e_top")
+
+    assert {item["label"] for item in response["cascaded"]} == {"seg", "gap"}
+    assert ready_project.list_composed()["composed"] == []
+
+
+def test_topological_order_puts_a_composed_dependency_first(ready_project):
+    """The DAG view must place the segment before the distance that reads it."""
+    for label, row, col, angle in (
+        ("e_top", 20.0, 80.0, np.pi / 2),
+        ("e_bottom", 140.0, 80.0, np.pi / 2),
+        ("e_left", 80.0, 20.0, 0.0),
+    ):
+        ready_project.add_measurement("EdgePoint", label, {
+            "row": row, "col": col, "angle": angle,
+            "length1": 10.0, "length2": 2.0, "sigma": 1.0, "threshold": 10.0,
+        })
+    ready_project.add_composed(
+        "TwoPointsLine", "seg",
+        {"point_a_label": "e_top", "point_b_label": "e_bottom"},
+    )
+    ready_project.add_composed(
+        "PointLineDistance", "gap",
+        {"point_label": "e_left", "line_label": "seg"},
+    )
+
+    order, is_valid, errors = ready_project._topological_sort()
+
+    assert is_valid and errors == []
+    assert order.index("seg") < order.index("gap")
