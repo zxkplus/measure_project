@@ -82,6 +82,7 @@ from measure.measure_template import (
 
 from measure.object_specs import (
     OBJECT_SPECS,
+    accepts_result_type,
     defaults_for,
     factory_table,
     get_spec,
@@ -1406,6 +1407,30 @@ class MultiTargetWorkflow:
         full_params = _get_defaults(object_type).copy()
         full_params.update(params)
 
+        # A composed tool resolves its inputs by label while the target is being
+        # measured, in declaration order.  A label that is not defined yet used to
+        # produce an invalid result with no error at all -- the tool looked
+        # configured and just measured nothing.  Reject the declaration instead.
+        spec = get_spec(object_type)
+        if spec.is_composed:
+            available = _resolvable_labels(self._measurement_defs)
+            for name, expected in spec.deps:
+                target = full_params.get(name)
+                if target is None:
+                    continue
+                actual = available.get(target)
+                if actual is None:
+                    raise ValueError(
+                        f"Dependency '{target}' (key={name}) is not defined yet for "
+                        f"{object_type} '{label}'. Add the measurement it names "
+                        f"first. Available: {sorted(available)}"
+                    )
+                if not accepts_result_type(expected, actual):
+                    raise ValueError(
+                        f"Dependency '{target}' (key={name}) produces '{actual}' but "
+                        f"{object_type} requires '{expected}'"
+                    )
+
         self._measurement_defs.append({
             "object_type": object_type,
             "label": label,
@@ -1420,27 +1445,56 @@ class MultiTargetWorkflow:
         return self
 
     def remove_measurement(self, label: str):
-        """Remove a measurement definition by label."""
+        """Remove a measurement definition and every composed tool fed by it.
+
+        A composed tool may feed another composed tool, so the cascade keeps going
+        until nothing references a removed label.  A single pass would leave a
+        dangling reference behind, which measures nothing without ever failing.
+        """
         self._measurement_defs = [
             d for d in self._measurement_defs if d["label"] != label
         ]
         # Also remove cached TemplateMatchPoint
         self._template_match_points.pop(label, None)
-        # Also remove any composed measurements that reference this label
-        self._measurement_defs = [
-            d for d in self._measurement_defs
-            if not _references_label(d, label)
-        ]
+        pending = [label]
+        while pending:
+            current = pending.pop(0)
+            dependents = [
+                d["label"] for d in self._measurement_defs
+                if _references_label(d, current)
+            ]
+            if not dependents:
+                continue
+            self._measurement_defs = [
+                d for d in self._measurement_defs if d["label"] not in dependents
+            ]
+            for name in dependents:
+                self._template_match_points.pop(name, None)
+                pending.append(name)
 
     def update_measurement(self, label: str, **params):
         """Update a measurement definition's params by label.
 
         Merges the given params into the existing definition, then rebuilds
-        cached TemplateMatchPoint instances if needed.
+        cached TemplateMatchPoint instances if needed.  Retargeting a composed
+        tool is checked like a declaration: pointing it at a tool that executes
+        later would silently measure nothing.
+
+        Raises:
+            ValueError: When the new params introduce a dependency that executes
+                after this tool.
         """
         for d in self._measurement_defs:
             if d["label"] == label:
+                previous = dict(d["params"])
+                broken_before = len(_unresolved_dependencies(self._measurement_defs))
                 d["params"].update(params)
+                if len(_unresolved_dependencies(self._measurement_defs)) > broken_before:
+                    d["params"] = previous
+                    raise ValueError(
+                        f"Updating '{label}' would make it depend on a tool that "
+                        f"executes later; dependencies must run first."
+                    )
                 break
         # Rebuild cached TemplateMatchPoint if the updated tool is one
         if self._alignment.template_image is not None:
@@ -1452,24 +1506,50 @@ class MultiTargetWorkflow:
         self._template_match_points.clear()
 
     def move_measurement_up(self, label: str):
-        """Move a measurement up in the execution order."""
+        """Move a measurement up in the execution order.
+
+        Raises:
+            ValueError: When the move would put a composed tool before one of its
+                inputs.  Execution follows this order, so crossing a dependency
+                would silently turn that tool into an invalid result.
+        """
         for i, d in enumerate(self._measurement_defs):
             if d["label"] == label and i > 0:
-                self._measurement_defs[i], self._measurement_defs[i - 1] = (
-                    self._measurement_defs[i - 1],
-                    self._measurement_defs[i],
-                )
+                self._swap_or_raise(i, i - 1, "up")
                 break
 
     def move_measurement_down(self, label: str):
-        """Move a measurement down in the execution order."""
+        """Move a measurement down in the execution order.
+
+        Raises:
+            ValueError: When the move would put a composed tool before one of its
+                inputs.
+        """
         for i, d in enumerate(self._measurement_defs):
             if d["label"] == label and i < len(self._measurement_defs) - 1:
-                self._measurement_defs[i], self._measurement_defs[i + 1] = (
-                    self._measurement_defs[i + 1],
-                    self._measurement_defs[i],
-                )
+                self._swap_or_raise(i, i + 1, "down")
                 break
+
+    def _swap_or_raise(self, i: int, j: int, direction: str) -> None:
+        """Swap two definitions, keeping every composed tool after its inputs.
+
+        Args:
+            i: Index of the definition being moved.
+            j: Index it is moving to.
+            direction: ``"up"`` or ``"down"``, for the error message.
+
+        Raises:
+            ValueError: When the swap introduces a dependency that executes later.
+        """
+        defs = self._measurement_defs
+        broken_before = len(_unresolved_dependencies(defs))
+        defs[i], defs[j] = defs[j], defs[i]
+        if len(_unresolved_dependencies(defs)) > broken_before:
+            defs[i], defs[j] = defs[j], defs[i]
+            raise ValueError(
+                f"Moving '{defs[i]['label']}' {direction} would place it before one "
+                f"of its inputs; dependencies must execute first."
+            )
 
     # ------------------------------------------------------------------
     # Inspection
@@ -2522,6 +2602,80 @@ def _references_label(defn: Dict[str, Any], target_label: str) -> bool:
         if val in (target_label + "_A", target_label + "_B"):
             return True
     return False
+
+
+def _resolvable_labels(defs: List[Dict[str, Any]]) -> Dict[str, str]:
+    """Map every label a composed tool may reference to its result type.
+
+    A bare ``EdgePair`` label is deliberately absent: the engine publishes the
+    pair's two detected edges as ``"<label>_A"`` / ``"<label>_B"`` and reserves the
+    bare label for the invalid placeholder it writes when the pair fails, so a
+    composed tool wired to the bare label would read a point that was never
+    measured.
+
+    Args:
+        defs: Measurement definitions in declaration order.
+
+    Returns:
+        ``{label: result_type}``, including composed labels and EdgePair endpoints.
+    """
+    available: Dict[str, str] = {}
+    for definition in defs:
+        object_type = definition.get("object_type")
+        label = definition.get("label")
+        spec = OBJECT_SPECS.get(object_type)
+        if spec is None or not label:
+            continue
+        if object_type == "EdgePair":
+            available[label + "_A"] = "point"
+            available[label + "_B"] = "point"
+            continue
+        available[label] = spec.result_type
+    return available
+
+
+def _unresolved_dependencies(defs: List[Dict[str, Any]]) -> List[str]:
+    """Describe composed tools whose inputs are not defined earlier in ``defs``.
+
+    Execution follows declaration order, so a dependency that comes later is never
+    available: the tool reads nothing and reports an invalid result.  Counting the
+    problems before and after an edit lets a reorder reject only the *new* breakage
+    instead of refusing to touch a model that is already inconsistent.
+
+    Args:
+        defs: Measurement definitions in declaration order.
+
+    Returns:
+        One human-readable line per unresolved or type-incompatible dependency.
+    """
+    seen: Dict[str, str] = {}
+    problems: List[str] = []
+    for definition in defs:
+        object_type = definition.get("object_type")
+        label = definition.get("label")
+        spec = OBJECT_SPECS.get(object_type)
+        if spec is None or not label:
+            continue
+        if spec.is_composed:
+            params = definition.get("params", {})
+            for name, expected in spec.deps:
+                target = params.get(name)
+                if target is None:
+                    continue
+                actual = seen.get(target)
+                if actual is None:
+                    problems.append(f"'{label}': {name}='{target}' is not defined yet")
+                elif not accepts_result_type(expected, actual):
+                    problems.append(
+                        f"'{label}': {name}='{target}' produces '{actual}', "
+                        f"requires '{expected}'"
+                    )
+        if object_type == "EdgePair":
+            seen[label + "_A"] = "point"
+            seen[label + "_B"] = "point"
+            continue
+        seen[label] = spec.result_type
+    return problems
 
 
 

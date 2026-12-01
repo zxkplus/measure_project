@@ -210,11 +210,22 @@ class TestMeasurements:
         labels = set(results[0].measurements)
         assert {"edge_a", "edge_b", "gap", "line"} <= labels
 
-    def test_composed_invalid_when_input_invalid(self):
-        """A composed object whose inputs are invalid must itself be invalid."""
+    def test_composed_input_must_be_declared(self):
+        """A label that does not exist is a configuration error, not a silent 0.0."""
         wf = taught_workflow(add_tools=False)
+        with pytest.raises(ValueError, match="is not defined yet"):
+            wf.add_measurement("TwoPointsDistance", "gap",
+                               point_a_label="missing_a", point_b_label="missing_b")
+
+    def test_composed_invalid_when_input_invalid(self):
+        """A composed object whose declared inputs fail must itself be invalid."""
+        wf = taught_workflow(add_tools=False)
+        # A probe over flat noise with a huge threshold finds no edge, so the
+        # input exists but is invalid -- which is different from not existing.
+        wf.add_measurement("EdgePoint", "flat", row=5.0, col=5.0, angle=0.0,
+                           length1=3.0, length2=1.0, threshold=200.0)
         wf.add_measurement("TwoPointsDistance", "gap",
-                           point_a_label="missing_a", point_b_label="missing_b")
+                           point_a_label="flat", point_b_label="flat")
         ref = make_reference()
         results = wf.measure(make_inspection(
             ref, [(int(PATCH_ORIGIN_ROW), int(PATCH_ORIGIN_COL))]))
@@ -512,16 +523,15 @@ class TestSegmentDistanceComposition:
         assert meta["warnings"] == []
         assert meta["tangential_overlap"] == pytest.approx(1.0)
 
-    def test_an_invalid_line_input_keeps_the_distance_invalid(self):
-        wf, image = self._taught_workflow()
-        # Remove one point feeding the top segment: that segment fails, and the
-        # composed distance must not fall back to 0.0 as if it had measured zero.
+    def test_removing_an_input_removes_the_whole_dependent_chain(self):
+        """A segment and the distance reading it both fall with their input."""
+        wf, _ = self._taught_workflow()
         wf.remove_measurement("a2")
 
-        gap = wf.measure(image)[0].measurements["gap"]
-        assert gap["valid"] is False
-        assert gap["value"] == 0.0
-        assert gap["meta"]["reason"] == "invalid_input"
+        # ``top`` loses its second point and ``gap`` loses its line: keeping either
+        # would leave a tool that measures nothing and never fails.  ``bottom`` is
+        # untouched because it never referenced the removed point.
+        assert [d["label"] for d in wf._measurement_defs] == ["a1", "b1", "b2", "bottom"]
 
     def test_a_degenerate_composition_says_why_it_is_invalid(self):
         """``tmpl_1 + tmpl_1`` must not read as an engine fault.
@@ -548,3 +558,92 @@ class TestSegmentDistanceComposition:
         text = wf.summary_text()
         assert "gap: [distance]" in text
         assert "tilt" in text
+
+
+# ---------------------------------------------------------------------------
+# Composed tools feeding other composed tools
+# ---------------------------------------------------------------------------
+
+
+class TestComposedDependencyOrder:
+    """A segment built from two points is a valid input for a point distance.
+
+    Execution follows declaration order, so the engine has to reject a dependency
+    that is defined later instead of measuring nothing and reporting an invalid
+    result that looks configured.
+    """
+
+    @staticmethod
+    def _scene():
+        image = np.zeros((200, 200), np.uint8)
+        image[50:120] = 255
+        wf = MultiTargetWorkflow()
+        wf.alignment = NoneAlignment()
+        wf.teach_without_search(image, center=(100.0, 100.0),
+                                size=(200.0, 200.0), angle_deg=0.0)
+        for label, row, col in (("a1", 50.0, 40.0), ("a2", 50.0, 160.0),
+                                ("p3", 120.0, 100.0)):
+            wf.add_measurement("EdgePoint", label, row=row, col=col,
+                               angle=np.pi / 2.0, length1=8.0, length2=2.0)
+        return wf, image
+
+    def _chain(self):
+        wf, image = self._scene()
+        wf.add_measurement("TwoPointsLine", "top",
+                           point_a_label="a1", point_b_label="a2")
+        wf.add_measurement("PointLineDistance", "gap",
+                           point_label="p3", line_label="top")
+        return wf, image
+
+    def test_measures_the_distance_from_a_composed_segment(self):
+        wf, image = self._chain()
+        target = wf.measure(image)[0]
+
+        assert target.valid
+        assert target.measurements["gap"]["valid"]
+        # Top edge at row 49.5, bottom edge at row 119.5.
+        assert target.measurements["gap"]["value"] == pytest.approx(70.0, abs=1e-6)
+
+    def test_a_dependency_declared_later_is_rejected(self):
+        wf, _ = self._scene()
+        with pytest.raises(ValueError, match="is not defined yet"):
+            wf.add_measurement("PointLineDistance", "gap",
+                               point_label="p3", line_label="top")
+
+    def test_a_dependency_of_the_wrong_type_is_rejected(self):
+        wf, _ = self._scene()
+        with pytest.raises(ValueError, match="requires 'line'"):
+            wf.add_measurement("PointLineDistance", "gap",
+                               point_label="p3", line_label="a1")
+
+    def test_a_bare_edge_pair_label_is_not_a_point(self):
+        """The pair publishes ``_A``/``_B``; its bare label is not resolvable."""
+        wf, _ = self._scene()
+        wf.add_measurement("EdgePair", "pair", row=50.0, col=100.0,
+                           angle=np.pi / 2.0, length1=60.0, length2=2.0)
+        with pytest.raises(ValueError, match="is not defined yet"):
+            wf.add_measurement("TwoPointsDistance", "x",
+                               point_a_label="pair", point_b_label="p3")
+        wf.add_measurement("TwoPointsDistance", "ok",
+                           point_a_label="pair_A", point_b_label="p3")
+        assert [d["label"] for d in wf._measurement_defs][-1] == "ok"
+
+    def test_removing_an_input_drops_the_whole_chain(self):
+        wf, _ = self._chain()
+        wf.remove_measurement("a1")
+        assert [d["label"] for d in wf._measurement_defs] == ["a2", "p3"]
+
+    def test_retargeting_a_tool_to_a_later_one_is_rejected(self):
+        wf, image = self._chain()
+        wf.add_measurement("TwoPointsLine", "late",
+                           point_a_label="a1", point_b_label="p3")
+        with pytest.raises(ValueError, match="executes later"):
+            wf.update_measurement("gap", line_label="late")
+        assert wf.measurement_defs[4]["params"]["line_label"] == "top"
+        assert wf.measure(image)[0].measurements["gap"]["value"] == pytest.approx(70.0)
+
+    def test_moving_a_tool_above_its_input_is_rejected(self):
+        wf, _ = self._chain()
+        with pytest.raises(ValueError, match="dependencies must execute first"):
+            wf.move_measurement_up("gap")
+        assert [d["label"] for d in wf._measurement_defs] == ["a1", "a2", "p3", "top", "gap"]

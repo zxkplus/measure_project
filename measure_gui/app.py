@@ -1723,7 +1723,11 @@ class MeasureApp:
         if not result:
             return
 
-        self._workflow.update_measurement(label, **result)
+        try:
+            self._workflow.update_measurement(label, **result)
+        except ValueError as error:
+            messagebox.showerror("提示", str(error))
+            return
         self._status_text.set(f"已更新组合测量: {label}")
 
     # ------------------------------------------------------------------
