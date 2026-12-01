@@ -1,6 +1,6 @@
 """Typed observations and geometric ports shared by atomic operations and recipes."""
 
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 from pydantic import Field, model_validator
 
@@ -30,10 +30,11 @@ class Line(Observation):
     ``start``/``end`` are the segment this line is drawn and reported with.  A
     fitted line inflates them by 10% of the sample span at each end so the drawing
     does not stop exactly on the outermost probe; ``start_measured``/``end_measured``
-    carry the support the probes actually covered.  They are absent when the
-    displayed endpoints already are the measured extent (a two-point segment), so a
-    consumer must fall back to ``start``/``end`` — use ``measured_or_display()``
-    rather than reading the fields directly.
+    carry the support the probes actually covered, and are absent when the displayed
+    endpoints already are the measured extent (a two-point segment).  Do not read
+    either pair directly to reason about the segment: call
+    ``measure.geometry_ops.measured_segment_endpoints`` with both, which is the one
+    definition of the choice that the engine also uses.
     """
 
     a: Optional[float] = None
@@ -43,19 +44,6 @@ class Line(Observation):
     end: Optional[Point] = None
     start_measured: Optional[Point] = None
     end_measured: Optional[Point] = None
-
-    def measured_or_display(self) -> Tuple[Optional[Point], Optional[Point]]:
-        """Return the endpoints describing the real measured support.
-
-        Segment lengths, datum choice and tangential overlap must use this pair: a
-        fitted line's displayed segment is 20% longer than what its probes covered.
-
-        Returns:
-            The measured pair when both points are present, otherwise ``start``/``end``.
-        """
-        if self.start_measured is not None and self.end_measured is not None:
-            return self.start_measured, self.end_measured
-        return self.start, self.end
 
     @model_validator(mode='after')
     def normalize(self) -> 'Line':

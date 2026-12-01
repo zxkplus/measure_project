@@ -65,6 +65,7 @@ from measure.computation_types import (
 from measure.geometry_ops import (
     line_angle,
     line_through_points,
+    measured_segment_endpoints,
     point_circle_distance,
     point_distance,
     point_line_distance,
@@ -225,17 +226,22 @@ class LineResult(GeometricResult):
         Use this whenever the segment's real support matters — comparing two
         lengths to pick a datum, reporting ``reference_length``, or computing how
         far the endpoints of one segment spread along another.  The display
-        endpoints would inflate those quantities for a ``FitLine``.
+        endpoints would inflate those quantities for a ``FitLine``.  The rule itself
+        lives in :func:`measure.geometry_ops.measured_segment_endpoints`, which the
+        v2 adapter calls too, so engine and API cannot drift apart.
 
         Returns:
             ``((start_x, start_y), (end_x, end_y))``, falling back to the display
             endpoints when no measured extent was recorded.
         """
         if self.measured_start_row is None or self.measured_end_row is None:
-            return ((self.start_col, self.start_row), (self.end_col, self.end_row))
-        return (
-            (float(self.measured_start_col), float(self.measured_start_row)),
-            (float(self.measured_end_col), float(self.measured_end_row)),
+            return measured_segment_endpoints(
+                (self.start_col, self.start_row), (self.end_col, self.end_row))
+        return measured_segment_endpoints(
+            (self.start_col, self.start_row),
+            (self.end_col, self.end_row),
+            (self.measured_start_col, self.measured_start_row),
+            (self.measured_end_col, self.measured_end_row),
         )
 
 

@@ -19,6 +19,7 @@ from measure.geometric_fits import fit_circle_points, fit_line_points
 from measure.geometry_ops import (
     line_angle as shared_line_angle,
     line_through_points as shared_line_through_points,
+    measured_segment_endpoints as shared_measured_segment_endpoints,
     point_circle_distance as shared_point_circle_distance,
     point_distance as shared_point_distance,
     point_line_distance as shared_point_line_distance,
@@ -413,6 +414,10 @@ class SegmentDistanceResult(Observation):
 def _segment_value(line: Line) -> LineValue:
     """Build a typed segment from an observed line, preferring its measured extent.
 
+    Only adapts: which endpoint pair represents the segment is decided by
+    :func:`measure.geometry_ops.measured_segment_endpoints`, the same rule the
+    engine's ``LineResult.segment_endpoints`` uses.
+
     Args:
         line: Observable line whose ``a``/``b``/``c`` are already validated.
 
@@ -423,11 +428,17 @@ def _segment_value(line: Line) -> LineValue:
     Raises:
         ComputationContractError: When the coefficients or endpoints are unusable.
     """
-    start, end = line.measured_or_display()
-    if start is None or end is None:
-        return LineValue((line.a, line.b, line.c))
-    return LineValue((line.a, line.b, line.c), start=(start.x, start.y),
-                     end=(end.x, end.y))
+    coefficients = (line.a, line.b, line.c)
+    if line.start is None or line.end is None:
+        return LineValue(coefficients)
+    start, end = shared_measured_segment_endpoints(
+        (line.start.x, line.start.y), (line.end.x, line.end.y),
+        None if line.start_measured is None else
+        (line.start_measured.x, line.start_measured.y),
+        None if line.end_measured is None else
+        (line.end_measured.x, line.end_measured.y),
+    )
+    return LineValue(coefficients, start=start, end=end)
 
 
 def segment_distances(request: SegmentDistanceRequest,

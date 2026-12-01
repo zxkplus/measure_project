@@ -2724,10 +2724,11 @@ Normalized infinite a*x+b*y+c=0 line with optional endpoints.
 ``start``/``end`` are the segment this line is drawn and reported with.  A
 fitted line inflates them by 10% of the sample span at each end so the drawing
 does not stop exactly on the outermost probe; ``start_measured``/``end_measured``
-carry the support the probes actually covered.  They are absent when the
-displayed endpoints already are the measured extent (a two-point segment), so a
-consumer must fall back to ``start``/``end`` — use ``measured_or_display()``
-rather than reading the fields directly.
+carry the support the probes actually covered, and are absent when the displayed
+endpoints already are the measured extent (a two-point segment).  Do not read
+either pair directly to reason about the segment: call
+``measure.geometry_ops.measured_segment_endpoints`` with both, which is the one
+definition of the choice that the engine also uses.
 
 | Field | Type | Required | Default | Constraints / description |
 |---|---|---|---|---|

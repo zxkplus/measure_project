@@ -68,8 +68,11 @@ them by 10% of the sample span at each end so the drawing does not stop exactly 
 probe. `start_measured`/`end_measured` carry the support the probes actually covered and are present
 whenever the line was fitted from samples; a two-point segment omits them because its endpoints
 already are the measured extent. Anything that reasons about the segment itself — lengths, datum
-choice, tangential overlap — must use `measured_or_display()` rather than reading `start`/`end`,
-otherwise a fitted segment looks 20% longer than what was measured.
+choice, tangential overlap — must call `measure.geometry_ops.measured_segment_endpoints` with both
+pairs rather than reading `start`/`end`, otherwise a fitted segment looks 20% longer than what was
+measured. That function is the single definition of the choice: this service and the engine's
+`LineResult.segment_endpoints` both delegate to it, so the two cannot pick different endpoints for
+the same segment.
 
 All geometric composition requires compatible frames and units. A supplied invalid observation
 propagates invalidity. RMS comes directly from the selected samples' residuals. Sampled diameter

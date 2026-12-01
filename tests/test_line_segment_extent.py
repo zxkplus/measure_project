@@ -180,3 +180,62 @@ class TestSegmentDistanceUsesTheMeasuredExtent:
         assert result.meta["reference"] == "line_b"
         assert result.meta["wedge"] == pytest.approx(slope * 60.0 / norm, rel=1e-9)
         assert result.meta["wedge"] != pytest.approx(slope * 72.0 / norm, rel=1e-3)
+
+
+class TestOneRuleAcrossLayers:
+    """The engine and the v2 adapter must choose the same endpoint pair.
+
+    ``measured_segment_endpoints`` is the single definition; both layers call it, so
+    these assertions would fail as soon as one of them started deciding on its own.
+    """
+
+    DISPLAY = ((-5.0, 0.0), (115.0, 0.0))
+    MEASURED_INNER = ((0.0, 0.0), (100.0, 0.0))
+
+    @pytest.mark.parametrize(
+        "measured",
+        [None, MEASURED_INNER, ((1.0, 0.0), None), (None, (99.0, 0.0))],
+        ids=["none", "complete", "half-start", "half-end"],
+    )
+    def test_engine_and_v2_agree(self, measured):
+        from measure.geometry_ops import measured_segment_endpoints
+        from measure_api.v2.atomic_types import Line as V2Line
+        from measure_api.v2.families.geometry import _segment_value
+
+        measured_start, measured_end = measured if measured else (None, None)
+        (display_start, display_end) = self.DISPLAY
+
+        shared = measured_segment_endpoints(
+            display_start, display_end, measured_start, measured_end)
+
+        engine_line = LineResult(
+            label="l", a=0.0, b=1.0, c=0.0,
+            start_row=display_start[1], start_col=display_start[0],
+            end_row=display_end[1], end_col=display_end[0],
+            measured_start_row=None if measured_start is None else measured_start[1],
+            measured_start_col=None if measured_start is None else measured_start[0],
+            measured_end_row=None if measured_end is None else measured_end[1],
+            measured_end_col=None if measured_end is None else measured_end[0],
+        )
+        assert engine_line.segment_endpoints() == shared
+
+        v2_line = V2Line(
+            valid=True, a=0.0, b=1.0, c=0.0,
+            start={"x": display_start[0], "y": display_start[1]},
+            end={"x": display_end[0], "y": display_end[1]},
+            start_measured=None if measured_start is None
+            else {"x": measured_start[0], "y": measured_start[1]},
+            end_measured=None if measured_end is None
+            else {"x": measured_end[0], "y": measured_end[1]},
+        )
+        built = _segment_value(v2_line)
+        assert (built.start, built.end) == shared
+
+    def test_a_half_recorded_pair_never_mixes_the_two_layers(self):
+        """One measured endpoint must not be paired with an inflated display one."""
+        from measure.geometry_ops import measured_segment_endpoints
+
+        (display_start, display_end) = self.DISPLAY
+        assert measured_segment_endpoints(
+            display_start, display_end, (0.0, 0.0), None
+        ) == (display_start, display_end)

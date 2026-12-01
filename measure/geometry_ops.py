@@ -14,7 +14,7 @@ v2 geometry family.
 from __future__ import annotations
 
 import math
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -313,9 +313,46 @@ def _tangential_overlap(reference, other) -> float:
     # exactly aligned pair).
     if ratio >= 1.0 - 1e-9:
         return 1.0
-    if ratio <= 1e-9:
+    if ratio <= 1.0e-9:
         return 0.0
     return ratio
+
+
+def measured_segment_endpoints(
+    start: XY, end: XY,
+    measured_start: Optional[XY] = None,
+    measured_end: Optional[XY] = None,
+) -> Tuple[XY, XY]:
+    """Choose the endpoint pair that describes the segment's real support.
+
+    A fitted segment reports display endpoints inflated by 10% of the sample span
+    at each end, so the drawing does not stop exactly on the outermost probe.  Any
+    quantity that reasons about the segment itself — its length, which of two
+    segments is the datum, how far its endpoints spread along a reference — must
+    use the measured pair instead.  Results that never recorded one (a two-point
+    segment, an older asset) carry the measured extent in the display fields
+    already, so the fallback is exact rather than approximate.
+
+    This is the single definition of that rule: ``LineResult.segment_endpoints``
+    and the v2 ``Line`` adapter both call it, so the engine and the API cannot
+    drift into choosing different endpoints for the same segment.
+
+    Args:
+        start: Display start point ``(x, y)``.
+        end: Display end point ``(x, y)``.
+        measured_start: Measured start point, when the source recorded one.
+        measured_end: Measured end point, when the source recorded one.
+
+    Returns:
+        ``(start, end)`` as float tuples, in the source's own coordinate space and
+        unit.  A half-recorded measured pair is ignored: an unmeasured end would
+        otherwise be silently replaced by the inflated one.
+    """
+    if measured_start is None or measured_end is None:
+        return ((float(start[0]), float(start[1])),
+                (float(end[0]), float(end[1])))
+    return ((float(measured_start[0]), float(measured_start[1])),
+            (float(measured_end[0]), float(measured_end[1])))
 
 
 def segment_distance(
