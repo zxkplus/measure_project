@@ -24244,6 +24244,13 @@
             "title": "Pyramid Max Template Size",
             "default": 128
           },
+          "pyramid_verify_levels": {
+            "type": "integer",
+            "maximum": 8.0,
+            "minimum": 0.0,
+            "title": "Pyramid Verify Levels",
+            "default": 0
+          },
           "fine_search_policy": {
             "anyOf": [
               {

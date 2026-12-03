@@ -429,6 +429,20 @@ def render_variant(pixels: Array, angle_rad: float, scale: float,
     height, width = pixels.shape[:2]
     linear, low, size, (center_x, center_y) = _variant_geometry(
         pixels.shape, angle_rad, scale, origin)
+    if abs(angle_rad) < 1e-12 and abs(scale - 1.0) < 1e-12:
+        # Identity pose: the warp would sample every pixel onto itself, so return
+        # the support unchanged instead of paying two full-canvas warpAffine calls.
+        # An unmasked support has an entirely valid footprint, reported as None so
+        # the scanner skips both the mask trim and the masked-correlation branch.
+        if mask is None:
+            variant_mask = None
+        else:
+            footprint = (np.asarray(mask) > 0.5).astype(np.float32)
+            variant_mask = footprint if footprint.sum() > 0 else None
+        return RenderedVariant(pixels=pixels, mask=variant_mask,
+                               matrix=np.eye(3, dtype=np.float64),
+                               center=(float(center_x), float(center_y)),
+                               size_wh=(int(width), int(height)))
     if inplace:
         # Rotate inside the original canvas, matching the historical template
         # search: the output keeps the template size and centre.
@@ -644,7 +658,7 @@ def correlate(search: Array, template: Array, mask: Optional[Array] = None, *,
     if mask is None or bool(np.asarray(mask).all()):
         # An entirely valid mask is ordinary NCC. OpenCV's masked path computes
         # the same score to within ~1e-6 but takes about four times as long, and
-        # ``render_variant`` hands back a full mask for any unrotated support.
+        # ``render_variant`` reports ``None`` for an unrotated unmasked support.
         scores = cv2.matchTemplate(area, variant, cv2.TM_CCOEFF_NORMED)
     else:
         # The mean-subtracted coefficient with a mask is the correct NCC: the
@@ -1010,6 +1024,24 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
     if decimated:
         scan_gray, scan_support = _decimate_pair(gray, prepared, factor)
 
+    # Halcon's second NumLevels value: track candidates down to this level instead
+    # of all the way to full resolution. Computed early so the single-pose
+    # short-circuit below can tell whether the verify grid equals the coarse grid.
+    verify_level = min(max(0, int(options.min_verify_level)),
+                       _levels_by_min_side(prepared))
+    verify_factor = 2.0 ** -verify_level if verify_level else 1.0
+    # When the verify grid is the coarse grid and there is exactly one pose, the
+    # coarse scan already covers the whole search at the final resolution: the
+    # neighbourhood rescan would repeat the same correlation in a window centred
+    # on the peak it just found, and the second decimation would rebuild an
+    # identical pair. Take the coarse peak (subpixel-refined) straight to full
+    # resolution instead. This also rescues a support that nearly fills the frame,
+    # where the template-sized refinement window is as costly as the full scan.
+    same_level_single = (decimated and abs(verify_factor - factor) < 1e-9
+                         and not options.coarse_fine
+                         and len(fine_angles) == 1 and len(fine_scales) == 1
+                         and options.max_matches == 1)
+
     # The coarse grid is thinned only when the caller asked for a two-pass pose
     # search; decimation alone does not thin it, because the coarse stage still
     # has to *find* the target before any neighbourhood exists.
@@ -1026,7 +1058,7 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
     coarse = _scan_once(scan_gray, scan_support, SearchOptions(
         score_threshold=min(options.score_threshold, options.coarse_score_threshold),
         max_matches=0, max_overlap=options.max_overlap,
-        subpixel=bool(options.subpixel) if single_pass else False,
+        subpixel=bool(options.subpixel) if (single_pass or same_level_single) else False,
         coarse_fine=False, angle_list=tuple(coarse_angles),
         scale_list=tuple(coarse_scales), metric=options.metric,
     ), image_space)
@@ -1045,6 +1077,31 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
                                 "unavailable_variant_count", 0),
                             "search_complete": True})
         return invalid(image_space, coarse.reason or "no_matches", diagnostics)
+
+    if same_level_single:
+        # The coarse peak is the final answer at the verify grid; map it straight
+        # to full resolution with the exact full-support centre offset (B1) and
+        # skip the redundant neighbourhood rescan and second decimation.
+        matches = [_rescale_match(m, 1.0 / factor, prepared, image_space)
+                   for m in coarse.value.matches]
+        accepted = [m for m in matches if m.score >= options.score_threshold - 1e-12]
+        distinct = suppress(accepted, options.max_overlap)
+        diagnostics.update({
+            "searched_variant_count": requested,
+            "ncc_evaluations": requested,
+            "pruned_variant_count": 0,
+            "fine_neighborhoods": 0,
+            "verify_level": verify_level,
+            "search_strategy": "single_decimated",
+            "unavailable_variant_count": coarse.diagnostics.get(
+                "unavailable_variant_count", 0),
+            "search_complete": coarse.diagnostics.get("search_complete", True),
+        })
+        diagnostics.update(ambiguity_report(distinct, _support_longest(prepared)))
+        selected = distinct[: options.max_matches] if options.max_matches else distinct
+        if not selected:
+            return invalid(image_space, "no_matches", diagnostics)
+        return observed(image_space, MatchSet(matches=tuple(selected)), diagnostics)
 
     if single_pass:
         # One pass already covered the whole requested grid at full resolution,
@@ -1096,13 +1153,10 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
     neighbourhoods = available[:fine_limit] if fine_limit else available
     diagnostics["fine_neighborhoods_available"] = len(available)
 
-    # Halcon's second NumLevels value: track the candidates down to this level
-    # instead of all the way to full resolution. Each level skipped multiplies
-    # the refinement's error by two, so this is an accuracy-for-time trade and
-    # the default (0) keeps the historical full-resolution refinement.
-    verify_level = min(max(0, int(options.min_verify_level)),
-                       _levels_by_min_side(prepared))
-    verify_factor = 2.0 ** -verify_level if verify_level else 1.0
+    # Halcon's second NumLevels value (computed above): track the candidates down
+    # to this level instead of all the way to full resolution. Each level skipped
+    # multiplies the refinement's error by two, so this is an accuracy-for-time
+    # trade and the default (0) keeps the historical full-resolution refinement.
     refine_gray, refine_support = gray, prepared
     if verify_level:
         refine_gray, refine_support = _decimate_pair(gray, prepared, verify_factor)
@@ -1147,7 +1201,7 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
             # The candidate lives in the coarse frame; move it into the verify
             # frame, refine there, then move the result back to full resolution.
             anchor_here = _rescale_match(anchor, verify_factor / factor,
-                                         prepared, image_space)
+                                         refine_support, image_space)
             found = _rescan_neighbourhood(refine_gray, refine_support, options,
                                           anchor_here, 1.0,
                                           local_angles, local_scales, image_space,
@@ -1599,37 +1653,52 @@ def _fine_span(prepared: PreparedSupport, options: SearchOptions,
 
 
 def _rescale_match(match: TemplateMatch, scale: float,
-                   prepared: PreparedSupport, image_space: Space) -> TemplateMatch:
+                   target: PreparedSupport, image_space: Space) -> TemplateMatch:
     """Re-express a match in a frame scaled by ``scale``.
 
-    Used to hand a coarse candidate to a finer or coarser pyramid level: scaling
-    both the linear part and the translation moves the whole pose, while the
-    rotation and the scale of the support are unchanged because a frame change
-    is a similarity.
+    Used to hand a coarse candidate to a finer or coarser pyramid level. Only
+    the *image-side* translation rescales: the pose linear part (rotation and
+    scale) is grid-independent and must not be multiplied. The centre, anchor
+    and footprint are re-derived from the **target grid's** support, so the
+    final hop back to full resolution uses the full support's exact pixel-centre
+    offset instead of the decimated support's truncated one. A 2457 px support
+    decimated by 0.5 becomes 1228 px, whose offset 613.5 would map back to 1227
+    rather than the true 1228 -- a one-pixel bias this re-derivation removes.
 
     Args:
         match: Match in the source frame.
         scale: Target-frame coordinates per source-frame coordinate.
-        prepared: Support the match was produced from.
-        image_space: Space of the image the source frame belongs to.
+        target: Prepared support at the target grid (full resolution when the
+            match is being returned to the caller).
+        image_space: Space of the image the target frame belongs to.
 
     Returns:
         The same match in the target frame.
     """
     matrix = np.array(match.support_to_image.matrix, dtype=np.float64)
-    matrix[0:2, :] *= scale
+    linear = matrix[0:2, 0:2].copy()
+    translation = matrix[0:2, 2] * scale
+    # centre = translation + linear @ support_centre, exactly as _scan_once builds
+    # it, evaluated on the target grid's support rather than the source's.
+    _, _, size_wh, support_centre = _variant_geometry(
+        np.shape(target.pixels)[:2], match.angle_rad, match.scale, target.origin)
+    centre = translation + linear @ np.array(support_centre, dtype=np.float64)
+    anchor = translation + linear @ np.array(target.anchor_support, dtype=np.float64)
+    new_matrix = np.eye(3, dtype=np.float64)
+    new_matrix[0:2, 0:2] = linear
+    new_matrix[0:2, 2] = translation
     peak = None
     if match.peak_xy is not None:
         peak = (int(round(match.peak_xy[0] * scale)),
                 int(round(match.peak_xy[1] * scale)))
     return TemplateMatch(
-        center=(match.center[0] * scale, match.center[1] * scale),
-        anchor=(match.anchor[0] * scale, match.anchor[1] * scale),
+        center=(float(centre[0]), float(centre[1])),
+        anchor=(float(anchor[0]), float(anchor[1])),
         angle_rad=match.angle_rad, scale=match.scale, score=match.score,
-        support_to_image=make_mapping(matrix, source=prepared.support_space,
+        support_to_image=make_mapping(new_matrix, source=target.support_space,
                                       destination=image_space, kind="similarity"),
         peak_xy=peak,
-        size_wh=(match.size_wh[0] * scale, match.size_wh[1] * scale),
+        size_wh=(float(size_wh[0]), float(size_wh[1])),
     )
 
 
@@ -1856,13 +1925,15 @@ def _scan_once(gray: Array, prepared: PreparedSupport, options: SearchOptions,
         variant = rendered.pixels
         variant_mask = rendered.mask
         offset_x = offset_y = 0
-        if variant_mask is not None:
+        if variant_mask is not None and not bool(np.asarray(variant_mask).all()):
             # A masked support is mostly empty: trim the variant to the bounding
             # box of its valid pixels. Correlation ignores masked pixels anyway,
             # so the score is unchanged, but the footprint that has to fit the
             # frame is the content rather than the box. Without this a 45 degree
             # masked support is dropped for a bounding box far larger than
-            # anything it actually contains (the historical D07 defect).
+            # anything it actually contains (the historical D07 defect). An
+            # entirely valid mask needs no trim, and scanning it with nonzero
+            # costs tens of milliseconds on a multi-megapixel support for nothing.
             rows, cols = np.nonzero(variant_mask)
             if rows.size:
                 top, left = int(rows.min()), int(cols.min())

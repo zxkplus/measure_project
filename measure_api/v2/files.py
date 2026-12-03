@@ -305,6 +305,11 @@ class SharedFiles:
         integrity rather than identified: a checksum over 20 MB costs a few
         milliseconds where the previous full SHA-256 cost tens.
 
+        The whole read -- size, trailer, CRC and array -- runs on one open
+        descriptor. LRU eviction unlinks the path, but on POSIX an open descriptor
+        keeps the inode alive, so a concurrent eviction can no longer turn a hit
+        into a spurious ``cache_corrupt`` between the stat and a second open.
+
         Args:
             path: Cache file holding ``npy payload`` followed by ``crc32`` and
                 ``len`` as two little-endian uint32 values.
@@ -313,10 +318,18 @@ class SharedFiles:
             Decoded pixels, or ``None`` when the entry is absent or unusable.
         """
         try:
-            size = path.stat().st_size
-            if size <= _CACHE_TRAILER:
-                return None
-            with path.open("rb") as source:
+            source = path.open("rb")
+        except FileNotFoundError:
+            # Evicted before we opened it: a clean miss, not a corrupt entry.
+            return None
+        except OSError:
+            counter("cache_corrupt")
+            return None
+        try:
+            with source:
+                size = os.fstat(source.fileno()).st_size
+                if size <= _CACHE_TRAILER:
+                    return None
                 source.seek(size - _CACHE_TRAILER)
                 trailer = source.read(_CACHE_TRAILER)
                 if len(trailer) != _CACHE_TRAILER:
@@ -335,14 +348,15 @@ class SharedFiles:
                         return None
                     running = zlib.crc32(chunk, running)
                     remaining -= len(chunk)
-            if running & 0xFFFFFFFF != checksum:
-                counter("cache_corrupt")
-                return None
-            image = np.load(path, allow_pickle=False)
-            if not isinstance(image, np.ndarray) or image.dtype != np.uint8:
-                return None
-            if image.ndim not in (2, 3):
-                return None
+                if running & 0xFFFFFFFF != checksum:
+                    counter("cache_corrupt")
+                    return None
+                source.seek(0)
+                image = np.load(source, allow_pickle=False)
+                if not isinstance(image, np.ndarray) or image.dtype != np.uint8:
+                    return None
+                if image.ndim not in (2, 3):
+                    return None
             try:
                 os.utime(path, None)
             except FileNotFoundError:

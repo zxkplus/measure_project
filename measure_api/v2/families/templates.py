@@ -44,7 +44,7 @@ from measure_api.v2.families.images import RotatedROI, encode_png, roi_to_patch_
 #: ``MEASURE_V2_TEMPLATE_CACHE=0`` disables the cache entirely.
 _TEMPLATE_CACHE: "OrderedDict[Tuple[str, int, int], Tuple[np.ndarray, Any, Any]]" = (
     OrderedDict())
-_TEMPLATE_CACHE_BYTES = 128 * 1024 * 1024
+_TEMPLATE_CACHE_BYTES = 512 * 1024 * 1024
 _TEMPLATE_CACHE_LOCK = threading.Lock()
 _TEMPLATE_CACHE_STATE = {"bytes": 0}
 
@@ -409,6 +409,12 @@ class TemplateSearch(StrictModel):
     # coarse_template_side. The mapping happens here and nowhere else.
     pyramid_levels: int = Field(default=0, ge=0, le=8)
     pyramid_max_template_size: int = Field(default=128, ge=8, le=32768)
+    # Halcon's second NumLevels value: the coarsest level at which a match is
+    # still verified. 0 (default) verifies at full resolution, preserving the
+    # published behaviour. Setting it equal to pyramid_levels keeps verification
+    # at the coarse resolution, which for a single-pose search lets the engine
+    # take the coarse peak straight to full resolution without a second scan.
+    pyramid_verify_levels: int = Field(default=0, ge=0, le=8)
     # None resolves to MEASURE_V2_TEMPLATE_FINE_POLICY (default "neighborhood").
     fine_search_policy: Optional[Literal["neighborhood", "whole"]] = None
     # Translation freedom, in pixels, on *each* side of the refinement window:
@@ -580,6 +586,7 @@ def _engine_options(options: TemplateSearch, *, algorithm: str,
         scale_step=float(options.scale_step),
         decimate_exponent=int(options.pyramid_levels),
         coarse_template_side=int(options.pyramid_max_template_size),
+        min_verify_level=int(options.pyramid_verify_levels),
         fine_search_radius_px=float(radius_px),
         fine_candidates=options.resolved_fine_candidates(),
         algorithm=algorithm,
@@ -658,6 +665,7 @@ def _engine_diagnostics(found, options: TemplateSearch, *, algorithm: str,
     radius = report.get("fine_search_radius")
     plan = {
         "resample": resample,
+        "search_strategy": str(report.get("search_strategy", "two_stage")),
         "coarse_poses": int(report.get("coarse_poses", 0) or 0),
         "fine_poses_per_neighborhood": int(
             report.get("fine_poses_per_neighborhood", 0) or 0),

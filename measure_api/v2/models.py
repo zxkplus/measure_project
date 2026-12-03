@@ -133,9 +133,9 @@ class ServiceSettings(StrictModel):
     operation_retention_seconds: float = Field(default=86400, gt=0)
     expired_retention_seconds: float = Field(default=86400, gt=0)
     max_retained_operations: int = Field(default=10000, ge=1)
-    max_worker_memory_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=16 * 1024 * 1024)
-    cache_max_bytes: int = Field(default=256 * 1024 * 1024, ge=0)
-    cache_max_entries: int = Field(default=64, ge=0)
+    max_worker_memory_bytes: int = Field(default=8 * 1024 * 1024 * 1024, ge=16 * 1024 * 1024)
+    cache_max_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=0)
+    cache_max_entries: int = Field(default=256, ge=0)
     shutdown_wait_seconds: float = Field(default=5.0, ge=0, le=60)
 
     @field_validator("shared_roots")

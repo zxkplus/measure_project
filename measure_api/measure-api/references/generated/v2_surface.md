@@ -337,7 +337,7 @@ documented in full in `docs/v2-api-reference.md` plus the raw
 | `TemplatePointLocalizationDiagnostics` | object | 5 |
 | `TemplatePointRequest` | object | 8 |
 | `TemplatePointResult` | object | 8 |
-| `TemplateSearch` | object | 24 |
+| `TemplateSearch` | object | 25 |
 | `ThresholdPreprocessing` | object | 3 |
 | `TwoPointRequest` | object | 6 |
 | `UndistortionRequest` | object | 10 |

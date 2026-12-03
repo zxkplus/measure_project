@@ -5087,6 +5087,7 @@ NCC localization controls, angles clockwise and scales dimensionless.
 | `coarse_scale_step` | number | no | `0.1` | exclusiveMinimum: 0.0; maximum: 10.0 |
 | `pyramid_levels` | integer | no | `0` | minimum: 0.0; maximum: 8.0 |
 | `pyramid_max_template_size` | integer | no | `128` | minimum: 8.0; maximum: 32768.0 |
+| `pyramid_verify_levels` | integer | no | `0` | minimum: 0.0; maximum: 8.0 |
 | `fine_search_policy` | `"neighborhood"`, `"whole"` or null | no | `not declared` | — |
 | `fine_search_expand_px` | integer | no | `24` | minimum: 0.0; maximum: 4096.0 |
 | `fine_candidates` | integer or null | no | `not declared` | anyOf[0] minimum: 1.0; anyOf[0] maximum: 1000.0 |
