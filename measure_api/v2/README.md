@@ -44,6 +44,17 @@ exported production tasks the 37-pose rotation search measured 3.98 s at one thr
 0.77 s at the default; single-pose tasks do not change. Each compute worker gets this many pose
 threads, so keep `max_workers * MEASURE_V2_SEARCH_THREADS` inside the physical core count.
 
+The worker's memory limit also caps this width: one concurrent pose needs about
+`3 x 4 x getOptimalDFTSize(W + variant_w) x getOptimalDFTSize(H + variant_h)` bytes (roughly
+500 MB for a 4096x3072 frame and a 2457x2733 support), because `TM_CCOEFF_NORMED` holds the
+correlation result plus three normalisation plans at once. The engine reduces the pose threads
+so that `threads x per_pose` fits `max_worker_memory_bytes`, and reports the width it actually
+used as `search_plan.threads`. A grid whose *single* pose cannot fit is refused before any
+correlation with a retryable `429 operation.memory_limit`; `diagnostics.pose_*` carries the
+estimate, the budget and the per-pose cost. Raise `max_worker_memory_bytes` or narrow the search
+area rather than lowering the thread count: the peak scales with concurrency, not with the grid
+size.
+
 ## Caller contract
 
 - A file reference is either `{root: "exchange", path: "images/input.png"}` or

@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, List, Optional, Tuple
 
 import cv2
@@ -76,8 +76,13 @@ class SupportSpec:
 DEFAULT_SEARCH_THREADS = 16
 MAX_SEARCH_THREADS = 64
 
-#: Upper bound on the working set the concurrent pose evaluation may hold.
-POSE_GRID_MEMORY_BYTES = 768 * 1024 * 1024
+#: Padded-DFT planes one *concurrent* pose holds at its peak. ``TM_CCOEFF_NORMED``
+#: keeps the cross-correlation result plus three normalisation terms, each a plan
+#: of the padded (search + variant) grid. Calibrated with
+#: ``scripts/pose_grid_memory_probe.py`` on a 4096x3072 frame with a 2457x2733
+#: support: 1 thread peaks at 432 MB, 4 at 2.1 GB, 16 at 8.1 GB, i.e. about
+#: 510 MB per concurrent pose -- 3.0 planes of 170 MB.
+POSE_WORKSPACE_PLANES = 3.0
 
 
 def search_threads() -> int:
@@ -185,6 +190,10 @@ class SearchOptions:
     #: Pose-evaluation threads; 0 asks the engine to decide from the environment
     #: and the CPU count. Results do not depend on this value.
     search_threads: int = 0
+    #: Bytes the pose grid may occupy; 0 disables the memory-based cap and keeps
+    #: the historical behaviour. The service passes its worker limit here so the
+    #: engine can bound concurrency by the memory it actually needs.
+    memory_budget_bytes: int = 0
     #: Halcon's Metric: ``use_polarity`` requires the part to keep its contrast,
     #: ``ignore_global_polarity`` also accepts a globally inverted one. The
     #: latter is a score magnitude, so it accepts the photographic negative too
@@ -239,6 +248,10 @@ class SearchOptions:
         if self.metric not in METRIC_VALUES:
             raise contract_error("contract.invalid_parameter",
                                  f"unknown metric {self.metric!r}", "search.metric")
+        if self.memory_budget_bytes < 0:
+            raise contract_error("contract.invalid_parameter",
+                                 "memory_budget_bytes must be >= 0",
+                                 "search.memory_budget_bytes")
 
     def resolved_fine_candidates(self) -> Optional[int]:
         """Return how many coarse neighbourhoods the fine stage may refine.
@@ -393,6 +406,76 @@ def variant_size(pixels: Array, angle_rad: float, scale: float, *,
         The ``(width, height)`` the variant would have.
     """
     return _variant_geometry(np.shape(pixels), angle_rad, scale, origin)[2]
+
+
+def pose_workspace_bytes(search_shape: Tuple[int, ...], variant_shape: Tuple[int, ...],
+                         *, planes: float = POSE_WORKSPACE_PLANES) -> int:
+    """Return the peak workspace one concurrent pose needs.
+
+    ``TM_CCOEFF_NORMED`` correlates on a padded DFT grid sized by the search area
+    plus the variant, and holds the cross-correlation result plus three
+    normalisation plans of that size at the peak. Summing only the input arrays
+    -- what the historical budget did -- under-counts by about six times: a
+    4096x3072 frame with a 2457x2733 support needs about 430 MB per concurrent
+    pose, not the 77 MB its two inputs occupy.
+
+    Args:
+        search_shape: Height/width of the search area.
+        variant_shape: Height/width of the rendered variant.
+        planes: Padded-DFT planes one pose holds at its peak.
+
+    Returns:
+        Estimated peak bytes for one concurrent pose, at least zero.
+    """
+    height, width = int(search_shape[0]), int(search_shape[1])
+    variant_height, variant_width = int(variant_shape[0]), int(variant_shape[1])
+    padded_w = cv2.getOptimalDFTSize(max(1, width + variant_width))
+    padded_h = cv2.getOptimalDFTSize(max(1, height + variant_height))
+    return int(round(float(planes) * 4.0 * padded_w * padded_h))
+
+
+def _pose_evaluation_plan(options: "SearchOptions", gray: Array, support: Array,
+                          poses: List[Tuple[float, float]], origin: str
+                          ) -> Tuple[int, int, int, int]:
+    """Return ``(requested, effective, per_pose, estimated_peak)`` for one grid.
+
+    Peak memory scales with the number of poses evaluated *at once*, not with the
+    size of the grid: measured on a 4096x3072 frame with a 2457x2733 support,
+    1 thread peaks at 432 MB and 16 threads at 8.1 GB, while a 16-pose grid at one
+    thread stays at 432 MB. The budget therefore caps concurrency, exactly the
+    quantity it can control.
+
+    ``effective`` is ``0`` when even a single pose cannot fit the budget; the
+    caller refuses the grid before correlating rather than letting the worker's
+    allocation limit or the resident-memory guard stop it mid-flight.
+
+    Args:
+        options: Search policy carrying the thread count and the byte budget.
+        gray: Search area pixels.
+        support: Support pixels the variants are rendered from.
+        poses: ``(angle, scale)`` pairs that will be evaluated.
+        origin: Variant origin policy of the prepared support.
+
+    Returns:
+        ``(requested_threads, effective_threads, per_pose_bytes, estimated_peak)``.
+    """
+    requested = int(options.search_threads) if options.search_threads else search_threads()
+    largest = (0, 0)
+    for angle, scale in poses:
+        width, height = variant_size(support, angle, scale, origin=origin)
+        largest = (max(largest[0], int(width)), max(largest[1], int(height)))
+    per_pose = (pose_workspace_bytes(np.shape(gray), (largest[1], largest[0]))
+                if largest[0] and largest[1] else 0)
+    baseline = int(np.asarray(gray).nbytes) + int(np.asarray(support).nbytes)
+    cap = min(requested, len(poses)) if len(poses) > 1 else 1
+    budget = int(options.memory_budget_bytes)
+    if budget <= 0 or per_pose <= 0:
+        return requested, cap, per_pose, baseline + cap * per_pose
+    available = budget - baseline
+    if available < per_pose:
+        return requested, 0, per_pose, baseline + per_pose
+    effective = max(1, min(cap, available // per_pose))
+    return requested, effective, per_pose, baseline + effective * per_pose
 
 
 def render_variant(pixels: Array, angle_rad: float, scale: float,
@@ -1055,12 +1138,17 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
     # peaks the caller asked for; a pass that only seeds neighbourhoods stays at
     # integer peaks because the refinement below will subpixel them anyway.
     single_pass = not decimated and not options.coarse_fine
-    coarse = _scan_once(scan_gray, scan_support, SearchOptions(
+    # ``replace`` keeps every control the caller set, including search_threads and
+    # the memory budget. Rebuilding a fresh SearchOptions here silently dropped
+    # them: an explicit 4 threads (or MEASURE_V2_SEARCH_THREADS=4) fell back to the
+    # engine default of 16 for every coarse scan and neighbourhood rescan.
+    coarse = _scan_once(scan_gray, scan_support, replace(
+        options,
         score_threshold=min(options.score_threshold, options.coarse_score_threshold),
-        max_matches=0, max_overlap=options.max_overlap,
+        max_matches=0,
         subpixel=bool(options.subpixel) if (single_pass or same_level_single) else False,
         coarse_fine=False, angle_list=tuple(coarse_angles),
-        scale_list=tuple(coarse_scales), metric=options.metric,
+        scale_list=tuple(coarse_scales), inplace_variants=False,
     ), image_space)
     diagnostics = {
         "requested_variant_count": requested,
@@ -1069,6 +1157,11 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
         "pyramid_levels": _resolve_levels(prepared, options),
         "search_strategy": "two_stage",
     }
+    for key in ("pose_threads_requested", "pose_threads_effective",
+                "pose_workspace_bytes", "pose_memory_estimate_bytes",
+                "pose_memory_budget_bytes"):
+        if key in coarse.diagnostics:
+            diagnostics[key] = coarse.diagnostics[key]
     if decimated:
         diagnostics["pyramid_factor"] = float(factor)
     if not coarse.valid or coarse.value is None:
@@ -1748,11 +1841,14 @@ def _rescan_neighbourhood(gray: Array, prepared: PreparedSupport,
     window = gray[top:bottom, left:right]
     if window.size == 0:
         return []
-    local = _scan_once(window, prepared, SearchOptions(
-        score_threshold=options.score_threshold, max_matches=0,
-        max_overlap=options.max_overlap, subpixel=options.subpixel,
-        coarse_fine=False, angle_list=tuple(angles), scale_list=tuple(scales),
-        metric=options.metric,
+    # ``replace`` keeps search_threads and the memory budget instead of dropping
+    # them, which silently forced every refinement window back to the engine
+    # default of 16 threads.
+    local = _scan_once(window, prepared, replace(
+        options,
+        max_matches=0, coarse_fine=False,
+        angle_list=tuple(angles), scale_list=tuple(scales),
+        inplace_variants=False,
     ), image_space)
     if stats is not None:
         stats["unavailable"] = stats.get("unavailable", 0) + int(
@@ -1987,11 +2083,23 @@ def _scan_once(gray: Array, prepared: PreparedSupport, options: SearchOptions,
         return matches, 0
 
     pose_grid = [(angle, scale) for angle in angles for scale in scales]
-    workers = int(options.search_threads) if options.search_threads else search_threads()
-    if workers > 1 and len(pose_grid) > 1:
-        working_set = int(gray.nbytes) + int(support_array.nbytes)
-        if working_set > 0:
-            workers = max(1, min(workers, POSE_GRID_MEMORY_BYTES // working_set))
+    requested_threads, effective_threads, per_pose, estimated_peak = _pose_evaluation_plan(
+        options, gray, support_array, pose_grid, prepared.origin)
+    workers = effective_threads if len(pose_grid) > 1 else 1
+    budget = int(options.memory_budget_bytes)
+    if effective_threads == 0:
+        # Not even one pose fits the budget, so the search cannot finish:
+        # refusing here costs nothing and reports why, where letting it start
+        # would hit the worker's allocation limit or be stopped by the
+        # resident-memory guard mid-correlation. Callers raise the budget, shrink
+        # the support or the search area, then retry.
+        return invalid(image_space, "search.memory_budget", {
+            "requested_variant_count": requested,
+            "pose_threads_requested": int(requested_threads),
+            "pose_workspace_bytes": int(per_pose),
+            "pose_memory_estimate_bytes": int(estimated_peak),
+            "pose_memory_budget_bytes": budget,
+        })
     if workers > 1 and len(pose_grid) > 1:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="pose-grid") as pool:
             # ``map`` keeps the input order, so the merged result never depends
@@ -2013,6 +2121,11 @@ def _scan_once(gray: Array, prepared: PreparedSupport, options: SearchOptions,
         "unavailable_variant_count": unavailable,
         "pruned_variant_count": 0,
         "search_complete": searched + unavailable == requested,
+        "pose_threads_requested": int(requested_threads),
+        "pose_threads_effective": int(effective_threads),
+        "pose_workspace_bytes": int(per_pose),
+        "pose_memory_estimate_bytes": int(estimated_peak),
+        "pose_memory_budget_bytes": int(options.memory_budget_bytes),
     }
     if not candidates:
         if unavailable and searched == 0:

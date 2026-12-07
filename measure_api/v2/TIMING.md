@@ -37,7 +37,8 @@ image). Every counter is operation-local, rounded to three decimals, and bounded
 | `decode_count`, `decode_ms`, `cache_hit`, `cache_miss`, `cache_write`, `cache_read_ms`, `cache_write_ms`, `cache_corrupt` | decoded-image cache behaviour |
 | `memory_hit`, `image_read`, `image_bytes` | operation-local decoded-array reuse |
 | `template_cache_hit`, `template_cache_miss` | validated-template reuse across operations in one worker process |
-| `pose_batches_parallel` | pose-grid batches evaluated on a thread pool (`search_plan.threads` reports the configured width) |
+| `pose_batches_parallel` | pose-grid batches evaluated on a thread pool (`search_plan.threads` reports the width the engine actually used, after the memory budget) |
+| `pose_workspace_bytes`, `pose_memory_estimate_bytes`, `pose_memory_budget_bytes` | per-pose correlation workspace, the grid's estimated peak, and the worker limit it was measured against |
 
 `pyramid_prepare` is now a retained span, so the previously unaccounted
 blur-and-decimate step between `preprocessing` and `coarse_search` is attributed.

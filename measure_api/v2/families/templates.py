@@ -552,7 +552,7 @@ def _engine_support(pixels: np.ndarray, metadata: TemplateMetadata) -> PreparedS
 
 
 def _engine_options(options: TemplateSearch, *, algorithm: str,
-                    radius_px: float) -> SearchOptions:
+                    radius_px: float, budget_bytes: int = 0) -> SearchOptions:
     """Translate the published search controls into the engine's policy object.
 
     This is the only place the two vocabularies meet: degrees to radians,
@@ -565,6 +565,8 @@ def _engine_options(options: TemplateSearch, *, algorithm: str,
         algorithm: ``"ncc"`` or ``"shape"``.
         radius_px: Half-side of a full-resolution refinement window. A value as
             large as the search area expresses the legacy "whole" policy.
+        budget_bytes: Worker memory limit the pose grid may occupy; zero keeps
+            the engine's uncapped behaviour.
 
     Returns:
         The engine policy for this request.
@@ -593,11 +595,13 @@ def _engine_options(options: TemplateSearch, *, algorithm: str,
         min_contrast=float(options.min_contrast),
         metric=str(options.metric),
         search_threads=search_threads(),
+        memory_budget_bytes=int(budget_bytes),
     )
 
 
 def locate_support(pixels: np.ndarray, metadata: TemplateMetadata,
-                   search: np.ndarray, options: TemplateSearch):
+                   search: np.ndarray, options: TemplateSearch, *,
+                   budget_bytes: int = 0):
     """Run the shared search for either matcher and report what it planned.
 
     Args:
@@ -605,6 +609,8 @@ def locate_support(pixels: np.ndarray, metadata: TemplateMetadata,
         metadata: Support provenance, anchor and preprocessing description.
         search: Preprocessed search area (the request's region crop).
         options: Request search controls.
+        budget_bytes: Worker memory limit the pose grid may occupy; zero keeps
+            the engine's uncapped behaviour.
 
     Returns:
         ``(observation, policy, ignored_fields)`` where ``policy`` is the
@@ -620,7 +626,8 @@ def locate_support(pixels: np.ndarray, metadata: TemplateMetadata,
               else float(options.fine_search_expand_px))
     found = search_support(
         np.ascontiguousarray(search), _engine_support(pixels, metadata),
-        _engine_options(options, algorithm=algorithm, radius_px=radius),
+        _engine_options(options, algorithm=algorithm, radius_px=radius,
+                        budget_bytes=budget_bytes),
         image_space=Space("inspection", "px"))
     counter("ncc_evaluations",
             float(found.diagnostics.get("ncc_evaluations", 0) or 0))
@@ -677,8 +684,11 @@ def _engine_diagnostics(found, options: TemplateSearch, *, algorithm: str,
         "fine_angle_policy": options.fine_angle_policy,
         # The edge-direction search evaluates poses sequentially, so reporting
         # the configured pose-thread count there would claim parallelism that
-        # does not happen.
-        "threads": 1 if algorithm == "shape" else search_threads(),
+        # does not happen. For NCC the engine's own report says how many threads
+        # it actually ran: the configured count can be lowered by the memory
+        # budget, and reporting the configuration would hide that.
+        "threads": (1 if algorithm == "shape" else int(
+            report.get("pose_threads_effective", search_threads()) or 1)),
         "ignored_fields": list(ignored),
     }
     diagnostics = {
@@ -701,6 +711,10 @@ def _engine_diagnostics(found, options: TemplateSearch, *, algorithm: str,
             "bounded_outside": bool(report.get("bounded_outside", False)),
         },
         "verify_level": int(report.get("verify_level", 0) or 0),
+        "pose_workspace_bytes": int(report.get("pose_workspace_bytes", 0) or 0),
+        "pose_memory_estimate_bytes": int(
+            report.get("pose_memory_estimate_bytes", 0) or 0),
+        "pose_memory_budget_bytes": int(report.get("pose_memory_budget_bytes", 0) or 0),
         "unavailable_variant_count": int(
             report.get("unavailable_variant_count", 0) or 0),
         "ambiguous": bool(report.get("ambiguous", False)),
@@ -740,7 +754,20 @@ def match_template(
     search = processed[region.y:region.y + region.height, region.x:region.x + region.width]
     if search.ndim != pixels.ndim or (search.ndim == 3 and search.shape[2] != pixels.shape[2]):
         raise ServiceError("template.channels_mismatch", "Template and image channels must agree")
-    found, policy, ignored = locate_support(pixels, metadata, search, options)
+    found, policy, ignored = locate_support(
+        pixels, metadata, search, options,
+        budget_bytes=int(context.settings.max_worker_memory_bytes))
+    if found.reason == "search.memory_budget":
+        # The pose grid cannot fit the worker's memory limit. Fail before any
+        # correlation with a retryable 429 instead of letting the resident-memory
+        # guard stop the operation mid-flight, which used to turn into a silent
+        # downstream failure (a template point here, a dependent measurement next).
+        raise ServiceError(
+            "operation.memory_limit", "Search pose grid exceeds the worker memory budget",
+            429, details={key: found.diagnostics[key] for key in (
+                "pose_threads_requested", "pose_workspace_bytes",
+                "pose_memory_estimate_bytes", "pose_memory_budget_bytes",
+            ) if key in found.diagnostics}, retryable=True)
     # The decimation factor is published from the engine's own report rather than
     # recomputed here: two formulas for one quantity is exactly the drift this
     # layer is meant to remove. No decimation means exactly 1.0.

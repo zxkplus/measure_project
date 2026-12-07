@@ -470,7 +470,9 @@ def align_controls(
                 "template.channels_mismatch", "Control and inspection channels differ",
             )
         search = TemplateSearch(score_threshold=control.score_threshold, max_matches=1)
-        found, _, _ = locate_support(pixels, metadata, local, search)
+        found, _, _ = locate_support(
+            pixels, metadata, local, search,
+            budget_bytes=int(context.settings.max_worker_memory_bytes))
         observation = ControlObservation(
             index=index, valid=False, reference_point=control.reference_point,
         )
