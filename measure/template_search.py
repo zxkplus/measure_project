@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, List, Optional, Tuple
@@ -101,6 +102,125 @@ def search_threads() -> int:
             pass  # An unusable value is treated as unconfigured.
     machines = os.cpu_count() or MAX_SEARCH_THREADS
     return max(1, min(DEFAULT_SEARCH_THREADS, machines))
+
+
+#: Default byte budget of the cross-frame variant cache. A rendered variant is
+#: a pure function of the immutable support, so caching rendered pixels trades
+#: memory for render time; ``0`` disables the cache entirely.
+DEFAULT_VARIANT_CACHE_BYTES = 256 * 1024 * 1024
+
+
+def variant_cache_bytes() -> int:
+    """Return the byte budget of the cross-frame variant cache.
+
+    ``MEASURE_TEMPLATE_VARIANT_CACHE_BYTES`` overrides the default; ``0``
+    disables the cache. An unparsable value is treated as unconfigured, the
+    same policy ``search_threads`` uses.
+
+    Returns:
+        Non-negative byte budget; ``0`` means "do not cache".
+    """
+    configured = os.getenv("MEASURE_TEMPLATE_VARIANT_CACHE_BYTES", "").strip()
+    if configured:
+        try:
+            return max(0, int(configured))
+        except ValueError:
+            pass  # An unusable value is treated as unconfigured.
+    return DEFAULT_VARIANT_CACHE_BYTES
+
+
+class _VariantCache:
+    """Cross-frame store of rendered pose variants.
+
+    A variant at a given (angle, scale) is a pure function of the immutable
+    support pixels, so the pixels rendered during one search are exactly what
+    the next search would render; storing them turns per-frame rendering into
+    a dictionary lookup. Entry tuples are read-only by contract: everything
+    that consumes a cached variant (:func:`correlate`, the pose mapping) copies
+    or reads it, and nothing may write into it.
+
+    The lock protects only the dictionary and the counters; rendering happens
+    outside it, so concurrent pose workers may render the same pose twice.
+    Both results are identical, and the second store is a no-op.
+    """
+
+    __slots__ = ("entries", "lock", "cap_bytes", "used_bytes", "hits", "misses")
+
+    def __init__(self, cap_bytes: int) -> None:
+        self.entries: dict = {}
+        self.lock = threading.Lock()
+        self.cap_bytes = max(0, int(cap_bytes))
+        self.used_bytes = 0
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key: tuple):
+        """Return the cached variant for ``key``, or ``None`` on a miss."""
+        with self.lock:
+            value = self.entries.get(key)
+            if value is not None:
+                self.hits += 1
+            else:
+                self.misses += 1
+            return value
+
+    def put(self, key: tuple, value: tuple) -> bool:
+        """Store ``value`` when it fits the budget; report whether it did.
+
+        A pose that does not fit is simply rendered again next frame; the
+        budget bounds memory, not correctness.
+        """
+        nbytes = int(np.asarray(value[0]).nbytes)
+        if value[1] is not None:
+            nbytes += int(np.asarray(value[1]).nbytes)
+        with self.lock:
+            if key in self.entries:
+                return True  # A concurrent worker stored the same pose first.
+            if self.used_bytes + nbytes > self.cap_bytes:
+                return False
+            self.entries[key] = value
+            self.used_bytes += nbytes
+            return True
+
+    def diagnostics(self) -> dict:
+        """Return the counters a search reports about this cache."""
+        with self.lock:
+            return {
+                "variant_cache_hits": int(self.hits),
+                "variant_cache_misses": int(self.misses),
+                "variant_cache_entries": len(self.entries),
+                "variant_cache_bytes": int(self.used_bytes),
+            }
+
+    def __getstate__(self) -> dict:
+        # A lock cannot be pickled and the cache is a runtime accelerator, so a
+        # pickled model keeps its counters and budget but not its lock or
+        # entries (they would pin the rendered arrays in the pickle).
+        with self.lock:
+            state = {name: getattr(self, name) for name in self.__slots__}
+        state["lock"] = None
+        state["entries"] = {}
+        state["used_bytes"] = 0
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        for name in self.__slots__:
+            setattr(self, name, state.get(name))
+        self.lock = threading.Lock()
+
+
+def new_variant_cache() -> Optional[_VariantCache]:
+    """Return a variant cache honouring the environment budget, or ``None``.
+
+    ``None`` keeps the engine on the render-per-evaluation path, so callers
+    treat a missing cache exactly like a disabled one.
+
+    Returns:
+        A cache bounded by :func:`variant_cache_bytes`, or ``None`` when the
+        budget is zero.
+    """
+    budget = variant_cache_bytes()
+    return _VariantCache(budget) if budget > 0 else None
 
 
 #: How much a coarse score may still grow on the way down to full resolution.
@@ -306,6 +426,11 @@ class PreparedSupport:
     mask: Optional[Array] = None
     #: Pixel convention of ``pixels``; see :func:`_variant`.
     origin: str = "continuous"
+    #: Optional cross-frame store of rendered pose variants. The engine reads
+    #: it while evaluating poses; owners that persist the support across frames
+    #: (``TemplatePoint``) supply one via :func:`new_variant_cache`. ``None``
+    #: keeps the render-per-evaluation path.
+    variant_cache: Optional[_VariantCache] = None
 
 
 @dataclass(frozen=True)
@@ -557,6 +682,68 @@ def render_variant(pixels: Array, angle_rad: float, scale: float,
     return RenderedVariant(pixels=variant, mask=variant_mask, matrix=matrix,
                            center=(float(center[0]), float(center[1])),
                            size_wh=(int(out_width), int(out_height)))
+
+
+def _variant_for_correlation(support_array: Array, prepared: PreparedSupport,
+                             options: "SearchOptions", angle: float,
+                             scale: float) -> Tuple[Array, Optional[Array],
+                                                    float, float, np.ndarray,
+                                                    XY]:
+    """Return the render-and-trim result one pose evaluation correlates.
+
+    The rendered pixels, the trimmed mask and the offsets depend only on the
+    pose and the immutable support -- never on the search image -- so the
+    result is reusable across frames and across rescan windows. ``inplace``
+    variants are excluded from the cache: their pixels may live in a
+    caller-owned buffer.
+
+    Args:
+        support_array: Float32 support pixels.
+        prepared: The support being searched; supplies the mask, the origin
+            policy and, when the owner persists one, the variant cache.
+        options: Search policy; only ``inplace_variants`` is read here.
+        angle: Clockwise pose angle in radians.
+        scale: Dimensionless pose scale.
+
+    Returns:
+        ``(pixels, mask, offset_x, offset_y, matrix, center)`` ready for
+        :func:`correlate`; every entry is read-only by contract.
+    """
+    cache = None if options.inplace_variants else prepared.variant_cache
+    key = (float(angle), float(scale), prepared.origin,
+           prepared.mask is not None, tuple(support_array.shape))
+    if cache is not None:
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+    rendered = render_variant(
+        support_array, angle, scale,
+        None if prepared.mask is None else prepared.mask,
+        inplace=options.inplace_variants, origin=prepared.origin)
+    variant = rendered.pixels
+    variant_mask = rendered.mask
+    offset_x = offset_y = 0
+    if variant_mask is not None and not bool(np.asarray(variant_mask).all()):
+        # A masked support is mostly empty: trim the variant to the bounding
+        # box of its valid pixels. Correlation ignores masked pixels anyway,
+        # so the score is unchanged, but the footprint that has to fit the
+        # frame is the content rather than the box. Without this a 45 degree
+        # masked support is dropped for a bounding box far larger than
+        # anything it actually contains (the historical D07 defect).
+        rows, cols = np.nonzero(variant_mask)
+        if rows.size:
+            top, left = int(rows.min()), int(cols.min())
+            bottom, right = int(rows.max()) + 1, int(cols.max()) + 1
+            if (top or left or bottom != variant.shape[0]
+                    or right != variant.shape[1]):
+                variant = variant[top:bottom, left:right]
+                variant_mask = variant_mask[top:bottom, left:right]
+                offset_y, offset_x = top, left
+    value = (variant, variant_mask, float(offset_x), float(offset_y),
+             rendered.matrix, rendered.center)
+    if cache is not None:
+        cache.put(key, value)
+    return value
 
 
 def _has_texture(pixels: Array) -> bool:
@@ -1990,8 +2177,26 @@ def search_support(
         })
     factor = _pyramid_factor(prepared, options)
     if options.algorithm == "shape":
-        return _shape_search(gray, prepared, options, image_space)
-    return _two_stage(gray, prepared, options, image_space, factor)
+        found = _shape_search(gray, prepared, options, image_space)
+    else:
+        found = _two_stage(gray, prepared, options, image_space, factor)
+    return _with_variant_cache_diagnostics(found, prepared)
+
+
+def _with_variant_cache_diagnostics(found: "Observation[MatchSet]",
+                                     prepared: PreparedSupport
+                                     ) -> "Observation[MatchSet]":
+    """Attach the support's variant-cache counters to a search result.
+
+    The counters cover the cache's whole lifetime, so they report what the
+    persistent owner (TemplatePoint) saved, not just this one search.
+    """
+    cache = prepared.variant_cache
+    if cache is None or not found.diagnostics:
+        return found
+    merged = dict(found.diagnostics)
+    merged.update(cache.diagnostics())
+    return replace(found, diagnostics=merged)
 
 
 def _scan_once(gray: Array, prepared: PreparedSupport, options: SearchOptions,
@@ -2014,31 +2219,9 @@ def _scan_once(gray: Array, prepared: PreparedSupport, options: SearchOptions,
 
     def evaluate(angle: float, scale: float):
         """Score one pose; return ``(matches, skipped)`` for that pose alone."""
-        rendered = render_variant(
-            support_array, angle, scale,
-            None if prepared.mask is None else prepared.mask,
-            inplace=options.inplace_variants, origin=prepared.origin)
-        variant = rendered.pixels
-        variant_mask = rendered.mask
-        offset_x = offset_y = 0
-        if variant_mask is not None and not bool(np.asarray(variant_mask).all()):
-            # A masked support is mostly empty: trim the variant to the bounding
-            # box of its valid pixels. Correlation ignores masked pixels anyway,
-            # so the score is unchanged, but the footprint that has to fit the
-            # frame is the content rather than the box. Without this a 45 degree
-            # masked support is dropped for a bounding box far larger than
-            # anything it actually contains (the historical D07 defect). An
-            # entirely valid mask needs no trim, and scanning it with nonzero
-            # costs tens of milliseconds on a multi-megapixel support for nothing.
-            rows, cols = np.nonzero(variant_mask)
-            if rows.size:
-                top, left = int(rows.min()), int(cols.min())
-                bottom, right = int(rows.max()) + 1, int(cols.max()) + 1
-                if (top or left or bottom != variant.shape[0]
-                        or right != variant.shape[1]):
-                    variant = variant[top:bottom, left:right]
-                    variant_mask = variant_mask[top:bottom, left:right]
-                    offset_y, offset_x = top, left
+        variant, variant_mask, offset_x, offset_y, matrix, center = \
+            _variant_for_correlation(support_array, prepared, options,
+                                      angle, scale)
         variant_height, variant_width = variant.shape[:2]
         if variant_height > gray.shape[0] or variant_width > gray.shape[1]:
             return [], 1
@@ -2058,14 +2241,14 @@ def _scan_once(gray: Array, prepared: PreparedSupport, options: SearchOptions,
             centre = min(1.0, max(-1.0, float(score)))
             peak_x, peak_y = (refine_peak_xy(scores, x, y, centre=centre)
                               if options.subpixel else (float(x), float(y)))
-            center_x = peak_x + rendered.center[0] - offset_x
-            center_y = peak_y + rendered.center[1] - offset_y
+            center_x = peak_x + center[0] - offset_x
+            center_y = peak_y + center[1] - offset_y
             if not (0.0 <= center_x <= gray.shape[1] - 1
                     and 0.0 <= center_y <= gray.shape[0] - 1):
                 continue
             # Reuse the render matrix, shifted to this peak: the reported pose is
             # then exact by construction instead of re-derived.
-            pose = rendered.matrix.copy()
+            pose = matrix.copy()
             pose[0, 2] += peak_x - offset_x
             pose[1, 2] += peak_y - offset_y
             anchor = pose @ np.array([prepared.anchor_support[0],
