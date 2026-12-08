@@ -36,6 +36,7 @@ skippable instead of forcing every model through a template.
 from __future__ import annotations
 
 #from measure_api.config import Config
+import base64
 import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -47,6 +48,7 @@ from measure.computation_types import (
     Array,
     Mapping2D,
     Observation,
+    RotatedBox,
     Space,
     contract_error,
     invalid,
@@ -65,7 +67,17 @@ from measure.measure_template import (
 )
 
 from measure.obb_source import ObbObservation, select_observations
-from measure.rectify import crop_and_straighten
+from measure.preprocessing import preprocess_pixels, preprocessing_spec_from_dict
+from measure.rectify import (
+    build_inverse_transform,
+    crop_and_straighten,
+    crop_region,
+)
+from measure.template_search import (
+    PreparedSupport,
+    SearchOptions,
+    search_support,
+)
 
 
 # =============================================================================
@@ -78,16 +90,25 @@ class AlignResult:
     """Result of aligning a target ROI in an inspection image.
 
     Attributes:
-        patch: Straightened (and optionally affine-refined) image patch.
+        patch: Straightened (and optionally control-region refined) image patch.
         M_inv: 2x3 affine matrix mapping original image coords → patch coords.
                Use :func:`map_point_via_affine` to map back.
-        control_matches: Per-control-point (row, col) match results, or None
+        control_matches: Per-control-region (row, col) match results, or None
                          for non-multi-point modes.
+        alignment_refined: True when the control regions actually produced a
+            refined warp.  False means the patch is the rigid crop, which is the
+            normal outcome when fewer than three regions matched or when the
+            estimated transform failed its residual check.
+        alignment_fallback_reason: Why the refinement was not used, so a caller
+            can surface "this frame degraded to rigid" instead of silently
+            reporting a slightly wrong pose as if it were refined.
     """
 
     patch: np.ndarray
     M_inv: np.ndarray  # 2x3, original → patch
     control_matches: Optional[List[Optional[Tuple[float, float]]]] = None
+    alignment_refined: bool = False
+    alignment_fallback_reason: Optional[str] = None
 
 
 # =============================================================================
@@ -550,97 +571,583 @@ class SingleBoxAlignment(AlignmentStrategy):
         return cls()
 
 
+# ControlPoint — one rectangular control region
 # =============================================================================
-# ControlPoint
-# =============================================================================
+
+#: Spaces of the two frames a control region crosses.  Distinct objects (not a
+#: shared ``Space("engine", "px")``) so a mapping that is accidentally used in the
+#: wrong direction cannot look valid: ``prepare_support``-style code checks the
+#: declared spaces of the mapping it is handed.
+_CONTROL_REFERENCE_SPACE = Space("control_reference", "px")
+_CONTROL_SUPPORT_SPACE = Space("control_support", "px")
+
+#: Smallest control-region side accepted, in pixels.  Below this the correlation
+#: is dominated by interpolation error and the peak is meaningless.
+MIN_CONTROL_SIDE_PX = 8.0
+
+#: A control region whose mask keeps less than this fraction of its pixels has no
+#: usable support left; rejecting it beats correlating against noise.
+MIN_MASKED_FRACTION = 0.02
+
+
+def encode_region_mask(mask: np.ndarray) -> Dict[str, Any]:
+    """Encode a boolean support mask for JSON persistence.
+
+    A mask is one bit per support pixel, so it is packed (``np.packbits``) and
+    base64-encoded with its shape.  A raw list of booleans would multiply a
+    model's manifest size by the region area for no benefit.
+
+    Args:
+        mask: Boolean array of shape ``(height, width)`` in support coordinates.
+
+    Returns:
+        ``{"shape": [h, w], "bits": "<base64>"}`` ready for ``json.dumps``.
+    """
+    array = np.asarray(mask, dtype=bool)
+    packed = np.packbits(array.reshape(-1))
+    return {
+        "shape": [int(array.shape[0]), int(array.shape[1])],
+        "bits": base64.b64encode(packed.tobytes()).decode("ascii"),
+    }
+
+
+def decode_region_mask(payload: Dict[str, Any]) -> Optional[np.ndarray]:
+    """Decode a mask written by :func:`encode_region_mask`.
+
+    Args:
+        payload: The stored mapping, or ``None``.
+
+    Returns:
+        The boolean mask, or ``None`` when nothing was stored.
+
+    Raises:
+        ValueError: On a malformed payload.
+    """
+    if not payload:
+        return None
+    try:
+        height, width = (int(v) for v in payload["shape"])
+        packed = np.frombuffer(base64.b64decode(payload["bits"]), dtype=np.uint8)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"malformed mask payload: {exc}") from exc
+    if height <= 0 or width <= 0:
+        raise ValueError("malformed mask payload: non-positive shape")
+    bits = np.unpackbits(packed)[: height * width]
+    if bits.size != height * width:
+        raise ValueError("malformed mask payload: truncated bits")
+    return bits.reshape(height, width).astype(bool)
 
 
 @dataclass
 class ControlPoint:
-    """A single alignment control point with its own template matcher.
+    """A rectangular control region with its own template matcher.
 
-    Used by :class:`MultiPointAlignment` to refine the affine transform
-    after coarse parent-template matching.
+    The region is expressed in **straightened-template (patch) coordinates**, not
+    in reference-image coordinates.  The patch is the frame every control region
+    is taught and matched in, so storing reference coordinates would silently
+    mis-place every region as soon as the taught box is rotated or its centre is
+    far from the patch origin — the defect that made the earlier point-based
+    control points unusable.  Convert with :func:`reference_box_to_patch`.
+
+    Unlike the earlier point + fixed 40 px square, the region has independent
+    width and height and its own orientation, so a long thin feature (an edge, a
+    slot, a printed line) can be covered instead of being forced into a square
+    that includes mostly background.
 
     Attributes:
         label: Unique identifier, e.g. ``"cp_0"``.
-        ref_row: Row coordinate in the **straightened template** space.
-        ref_col: Column coordinate in the **straightened template** space.
-        template_size: Side length of the square match template (px).
-        preprocessor_data: Serialised preprocessor dict (see
-            :class:`~measure_template.Preprocessor`).
-        match_score_threshold: Minimum NCC score (0–1).
-        angle_range: (min, max) search range in degrees.
-        template_point: The :class:`~measure_template.TemplatePoint`
-            instance created at teach time (not serialised directly).
+        center_row: Region centre row in patch coordinates.
+        center_col: Region centre column in patch coordinates.
+        height: Region height in pixels (patch axes, before rotation).
+        width: Region width in pixels.
+        angle_deg: Region orientation in degrees, **visually counter-clockwise
+            positive** — the same convention as the taught ROI box and the
+            manifest's ``box_angle_deg``.  Converted to ``RotatedBox``'s maths
+            convention inside the matcher.
+        preprocessor_data: Serialised preprocessor dict, as written by
+            ``measure.measure_template._PREPROCESSOR_REGISTRY`` classes.
+        match_score_threshold: Minimum NCC score for a valid match.
+        angle_range: ``(min, max)`` search range in degrees, relative to the
+            region's own orientation.  ``(0, 0)`` disables the angle search.
+        angle_step: Angle grid step in degrees.
+        search_radius_px: Local search window margin around the expected
+            position.  ``0`` searches the whole patch.  A positive value stops
+            the matcher from locking onto a repeated feature elsewhere.
+        use_subpixel: Refine the correlation peak to sub-pixel accuracy.
+        algorithm: ``"ncc"`` or ``"shape"``; usually inherited from the parent
+            template so a model does not mix matchers.
+        metric: Halcon-style polarity policy.
+        min_verify_level: Pyramid level that must still verify a candidate.
+        matcher: Built at teach time by :meth:`build_matcher`; not serialised.
     """
 
     label: str
-    ref_row: float
-    ref_col: float
-    template_size: int = 40
+    center_row: float
+    center_col: float
+    height: float = 40.0
+    width: float = 40.0
+    angle_deg: float = 0.0
     preprocessor_data: Dict[str, Any] = field(
         default_factory=lambda: {"type": "raw"}
     )
     match_score_threshold: float = 0.5
-    angle_range: Tuple[float, float] = (-15.0, 15.0)
+    angle_range: Tuple[float, float] = (-10.0, 10.0)
+    angle_step: float = 1.0
+    search_radius_px: float = 0.0
+    use_subpixel: bool = True
+    algorithm: str = "ncc"
+    metric: str = "use_polarity"
+    min_verify_level: int = 0
+
+    #: Optional inclusion mask in support coordinates ``(height, width)``: ``True``
+    #: keeps a pixel, ``False`` removes it from the correlation.  It is how glare,
+    #: background texture or a label inside the region is excluded without hunting
+    #: for a cleaner rectangle — the "ignore" brush in OV20i's aligner.
+    mask: Optional[np.ndarray] = field(
+        default=None, repr=False, compare=False
+    )
 
     # Set at teach time — not serialised directly
-    template_point: Optional[TemplatePoint] = field(default=None, repr=False)
+    matcher: Optional["_ControlRegionMatcher"] = field(
+        default=None, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self.center_row = float(self.center_row)
+        self.center_col = float(self.center_col)
+        self.height = float(self.height)
+        self.width = float(self.width)
+        self.angle_deg = float(self.angle_deg)
+        self.match_score_threshold = float(self.match_score_threshold)
+        self.angle_step = float(self.angle_step)
+        self.search_radius_px = float(self.search_radius_px)
+        self.min_verify_level = max(0, int(self.min_verify_level))
+        low, high = (float(self.angle_range[0]), float(self.angle_range[1]))
+        self.angle_range = (low, high)
+
+        if not (math.isfinite(self.center_row) and math.isfinite(self.center_col)):
+            raise ValueError(f"{self.label}: centre must be finite")
+        if self.height < MIN_CONTROL_SIDE_PX or self.width < MIN_CONTROL_SIDE_PX:
+            raise ValueError(
+                f"{self.label}: control region {self.height:.1f}x{self.width:.1f} px "
+                f"is smaller than the {MIN_CONTROL_SIDE_PX:.0f} px minimum"
+            )
+        if low > high:
+            raise ValueError(
+                f"{self.label}: angle_range must be ordered, got {self.angle_range}"
+            )
+        if self.angle_step <= 0.0:
+            raise ValueError(f"{self.label}: angle_step must be positive")
+        if not (-1.0 <= self.match_score_threshold <= 1.0):
+            raise ValueError(
+                f"{self.label}: match_score_threshold must be in [-1, 1]"
+            )
+        if self.search_radius_px < 0.0:
+            raise ValueError(f"{self.label}: search_radius_px must be >= 0")
+        if self.mask is not None:
+            mask = np.asarray(self.mask, dtype=bool)
+            expected = (int(self.height), int(self.width))
+            if mask.shape != expected:
+                raise ValueError(
+                    f"{self.label}: mask shape {mask.shape} does not match the "
+                    f"region support {expected}"
+                )
+            if mask.mean() < MIN_MASKED_FRACTION:
+                raise ValueError(
+                    f"{self.label}: mask keeps only {100.0 * mask.mean():.1f}% of "
+                    f"the region; nothing left to correlate"
+                )
+            self.mask = np.array(mask, copy=True)
+
+    # -- geometry -------------------------------------------------------------
+
+    @property
+    def template_size(self) -> float:
+        """Longest side, for readers that only understand one size.
+
+        Kept because ``ProjectManager``/old assets and the pre-rectangle model
+        format speak ``template_size``; new code must use height/width.
+        """
+        return max(self.height, self.width)
+
+    @property
+    def center(self) -> Tuple[float, float]:
+        """Centre as ``(row, col)``."""
+        return (self.center_row, self.center_col)
+
+    # -- teaching -------------------------------------------------------------
+
+    def build_matcher(self, template_image: np.ndarray) -> "_ControlRegionMatcher":
+        """Pin the support from the straightened template and build the matcher.
+
+        Args:
+            template_image: The straightened template (output of
+                :func:`measure.rectify.crop_and_straighten`) the region was
+                placed on.
+
+        Returns:
+            The matcher, also stored on ``self.matcher``.
+
+        Raises:
+            ValueError: When the region is not fully inside the template, or
+                carries no texture to correlate.
+        """
+        self.matcher = _ControlRegionMatcher(template_image, self)
+        return self.matcher
+
+    # -- inspection -----------------------------------------------------------
+
+    def match(self, patch: np.ndarray) -> Dict[str, Any]:
+        """Locate this control region in a rigidly aligned patch.
+
+        Args:
+            patch: The straightened patch being aligned.
+
+        Returns:
+            ``{"matched_row", "matched_col", "match_score", "valid",
+            "best_rotation_deg", "reason"}``; ``valid`` is false when the
+            matcher is missing, the score is below the threshold, or the search
+            window cannot contain the region.
+        """
+        if self.matcher is None:
+            return {
+                "matched_row": self.center_row,
+                "matched_col": self.center_col,
+                "match_score": -1.0,
+                "valid": False,
+                "best_rotation_deg": 0.0,
+                "reason": "no_matcher",
+            }
+        return self.matcher.match(patch)
+
+    # -- serialization --------------------------------------------------------
 
     def to_dict(self) -> Dict[str, Any]:
+        """Serialise, writing the legacy ``template_size`` spelling as well.
+
+        Old readers (``ProjectManager._control_points`` and third-party scripts)
+        only know ``ref_row``/``ref_col``/``template_size``; dropping those keys
+        would make a saved multi-point model unreadable to them.  ``height``/
+        ``width`` are authoritative for new readers.
+        """
         return {
             "label": self.label,
-            "ref_row": self.ref_row,
-            "ref_col": self.ref_col,
-            "template_size": self.template_size,
+            "ref_row": self.center_row,
+            "ref_col": self.center_col,
+            "template_size": int(round(self.template_size)),
+            "center_row": self.center_row,
+            "center_col": self.center_col,
+            "height": self.height,
+            "width": self.width,
+            "angle_deg": self.angle_deg,
             "preprocessor_data": self.preprocessor_data,
             "match_score_threshold": self.match_score_threshold,
             "angle_range": list(self.angle_range),
+            "angle_step": self.angle_step,
+            "search_radius_px": self.search_radius_px,
+            "use_subpixel": self.use_subpixel,
+            "algorithm": self.algorithm,
+            "metric": self.metric,
+            "min_verify_level": self.min_verify_level,
+            "mask": encode_region_mask(self.mask) if self.mask is not None else None,
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ControlPoint":
-        return cls(
-            label=data["label"],
-            ref_row=float(data["ref_row"]),
-            ref_col=float(data["ref_col"]),
-            template_size=int(data.get("template_size", 40)),
-            preprocessor_data=data.get("preprocessor_data", {"type": "raw"}),
-            match_score_threshold=float(
-                data.get("match_score_threshold", 0.5)
-            ),
-            angle_range=tuple(data.get("angle_range", (-15.0, 15.0))),
-        )
+        """Restore a control region, accepting the pre-rectangle spelling.
 
-    def build_template_point(
-        self, template_image: np.ndarray
-    ) -> TemplatePoint:
-        """Create the :class:`TemplatePoint` from the straightened template.
-
-        Args:
-            template_image: The straightened template image (output of
-                :func:`crop_and_straighten`) on which the control point
-                was placed.
+        An asset written before control regions became rectangles stores only a
+        point and a square side.  It is restored as a square region centred on
+        that point with zero rotation, which is exactly what the old engine
+        searched — so reopening an old model changes nothing.
         """
-        preprocessor = _deserialize_preprocessor(self.preprocessor_data)
-        angle_range_half = max(abs(self.angle_range[0]), abs(self.angle_range[1]))
-        use_rotation = angle_range_half > 1e-6
-
-        self.template_point = TemplatePoint(
-            template_image,
-            click_row=self.ref_row,
-            click_col=self.ref_col,
-            template_size=self.template_size,
-            preprocessor=preprocessor,
-            match_score_threshold=self.match_score_threshold,
-            use_subpixel=True,
-            rotation_invariant=use_rotation,
-            angle_range=(-angle_range_half, angle_range_half),
-            angle_step=1.0,
-            multi_target=False,
+        if "height" in data or "width" in data:
+            height = float(data.get("height", data.get("width", 40.0)))
+            width = float(data.get("width", data.get("height", 40.0)))
+            row = float(data.get("center_row", data.get("ref_row", 0.0)))
+            col = float(data.get("center_col", data.get("ref_col", 0.0)))
+        else:
+            side = float(data.get("template_size", 40))
+            height = width = side
+            row = float(data.get("ref_row", data.get("center_row", 0.0)))
+            col = float(data.get("ref_col", data.get("center_col", 0.0)))
+        return cls(
+            label=str(data.get("label", "cp")),
+            center_row=row,
+            center_col=col,
+            height=height,
+            width=width,
+            angle_deg=float(data.get("angle_deg", 0.0)),
+            preprocessor_data=dict(data.get("preprocessor_data", {"type": "raw"})),
+            match_score_threshold=float(data.get("match_score_threshold", 0.5)),
+            angle_range=tuple(data.get("angle_range", (-10.0, 10.0))),
+            angle_step=float(data.get("angle_step", 1.0)),
+            search_radius_px=float(data.get("search_radius_px", 0.0)),
+            use_subpixel=bool(data.get("use_subpixel", True)),
+            algorithm=str(data.get("algorithm", "ncc")),
+            metric=str(data.get("metric", "use_polarity")),
+            min_verify_level=int(data.get("min_verify_level", 0)),
+            mask=decode_region_mask(data.get("mask")),
         )
-        return self.template_point
+
+
+class _ControlRegionMatcher:
+    """Match one rectangular control region through the shared search kernel.
+
+    Why not :class:`~measure.measure_template.TemplatePoint`: that class crops an
+    axis-aligned *square* around a click point, so an arbitrary rectangle (and
+    any rotation) cannot be expressed without changing every template user, and
+    its acceptance helpers assume ``template_size / 2`` on all four sides.
+    Control regions are a private concept of this strategy, so they get their own
+    thin adapter over ``search_support`` — the same kernel stage 1 uses, which is
+    also why the two cannot drift.
+
+    The one non-obvious invariant: **the pose grid must be centred on the region's
+    own angle**, because the support is a straightened crop of an already-rotated
+    area.  Measured on a 60x24 region: with a 0 degree grid a region tilted 20
+    degrees matched 80 px away at score 0.95 (a plausible-looking false peak);
+    centred on 20 degrees it lands within 1 px at 0.97.
+    """
+
+    def __init__(self, patch: np.ndarray, cp: ControlPoint):
+        self.label = cp.label
+        self._spec = preprocessing_spec_from_dict(cp.preprocessor_data)
+        self._size_wh = (float(cp.width), float(cp.height))
+        # ``RotatedBox`` angles are maths CCW on (x, y) = (col, row); the stored
+        # box angle is visually CCW, hence the negation (same rule as
+        # ``_crop_angle``).
+        self._angle_rad = -math.radians(float(cp.angle_deg))
+        self._center_xy = (float(cp.center_col), float(cp.center_row))
+        self._radius = float(cp.search_radius_px)
+        self._score_threshold = float(cp.match_score_threshold)
+        self._use_subpixel = bool(cp.use_subpixel)
+        self._window_shape = tuple(int(v) for v in np.asarray(patch).shape[:2])
+        self._mask = None if cp.mask is None else np.asarray(cp.mask, dtype=bool).copy()
+        if self._mask is not None:
+            expected = (int(cp.height), int(cp.width))
+            if self._mask.shape != expected:
+                raise ValueError(
+                    f"{cp.label}: mask shape {self._mask.shape} does not match the "
+                    f"support {expected}"
+                )
+        self._support = self._build_support(patch)
+        self._options = self._build_options(cp)
+
+    # -- teaching -------------------------------------------------------------
+
+    def _build_support(self, patch: np.ndarray) -> PreparedSupport:
+        """Preprocess the patch, crop the region and pin it as a support."""
+        processed = self._preprocess(patch)
+        box = RotatedBox(self._center_xy, self._size_wh, self._angle_rad)
+        try:
+            crop = crop_region(
+                processed, box,
+                source=_CONTROL_REFERENCE_SPACE,
+                destination=_CONTROL_SUPPORT_SPACE,
+            )
+        except Exception as exc:  # noqa: BLE001 - re-raised with context
+            raise ValueError(
+                f"{self.label}: control region "
+                f"{self._size_wh[1]:.1f}x{self._size_wh[0]:.1f} px at "
+                f"({self._center_xy[1]:.1f}, {self._center_xy[0]:.1f}) cannot be "
+                f"cropped from the {self._window_shape[0]}x{self._window_shape[1]} "
+                f"template: {exc}"
+            ) from exc
+
+        valid = np.asarray(crop.valid_mask, dtype=bool)
+        if valid.size == 0 or valid.mean() < 0.999:
+            raise ValueError(
+                f"{self.label}: control region is not fully inside the "
+                f"{self._window_shape[0]}x{self._window_shape[1]} template "
+                f"({100.0 * (1.0 - valid.mean()):.1f}% falls outside). "
+                f"Shrink or move the region."
+            )
+
+        pixels = np.ascontiguousarray(crop.pixels, dtype=np.float32)
+        mask = self._mask
+        if mask is not None:
+            # Excluded pixels are zeroed rather than interpolated away: a masked
+            # glare blob must not contribute *any* correlation energy, and a zero
+            # inside the footprint would otherwise look like real dark pixels.
+            valid = valid & mask
+            pixels[~valid] = 0.0
+        if int(valid.sum()) < 4 or float(pixels[valid].std()) <= 1e-6:
+            raise ValueError(
+                f"{self.label}: control region has no usable texture "
+                f"(constant pixels, or the mask removed almost everything); "
+                f"NCC cannot locate it. Pick an area with visible structure."
+            )
+        if self._radius > 0.0:
+            window = self._window_for(self._window_shape)
+            rows = window[1] - window[0]
+            cols = window[3] - window[2]
+            need_h, need_w = pixels.shape[:2]
+            if rows < need_h or cols < need_w:
+                raise ValueError(
+                    f"{self.label}: search window {rows}x{cols} px cannot hold the "
+                    f"{need_h}x{need_w} px control region; lower search_radius_px "
+                    f"or enlarge the region"
+                )
+
+        return PreparedSupport(
+            pixels=pixels,
+            valid_mask=valid,
+            anchor_support=(pixels.shape[1] / 2.0, pixels.shape[0] / 2.0),
+            support_to_reference=crop.mapping,
+            reference_space=_CONTROL_REFERENCE_SPACE,
+            support_space=_CONTROL_SUPPORT_SPACE,
+            mask=mask,
+        )
+
+    def _preprocess(self, patch: np.ndarray) -> np.ndarray:
+        """Apply the region's preprocessing to a patch.
+
+        ``preprocess_pixels`` only accepts 8-bit input, and the patch handed in by
+        :meth:`MultiPointAlignment.align` is ``uint8`` by construction; the clip
+        keeps the contract explicit for a caller that passes a float patch.
+        """
+        image = np.asarray(patch)
+        if image.ndim == 3:
+            image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        if image.dtype != np.uint8:
+            image = np.clip(image, 0, 255).astype(np.uint8)
+        return preprocess_pixels(image, self._spec)
+
+    def _build_options(self, cp: ControlPoint) -> SearchOptions:
+        """Build the pose grid centred on the region's own orientation."""
+        half_low = math.radians(float(cp.angle_range[0]))
+        half_high = math.radians(float(cp.angle_range[1]))
+        return SearchOptions(
+            score_threshold=self._score_threshold,
+            max_matches=1,
+            max_overlap=0.0,
+            subpixel=self._use_subpixel,
+            # The region is small and the grid is short; a coarse stage can only
+            # move the peak to the wrong neighbourhood, so scan at full
+            # resolution directly.
+            coarse_fine=False,
+            angle_min_rad=self._angle_rad + half_low,
+            angle_max_rad=self._angle_rad + half_high,
+            angle_step_rad=math.radians(float(cp.angle_step)),
+            scale_min=1.0,
+            scale_max=1.0,
+            scale_step=1.0,
+            algorithm=str(cp.algorithm),
+            metric=str(cp.metric),
+            min_verify_level=int(cp.min_verify_level),
+            decimate_exponent=0,
+            coarse_template_side=128,
+            fine_search_radius_px=max(16.0, min(float(cp.width), 64.0)),
+        )
+
+    # -- inspection -----------------------------------------------------------
+
+    def _rotated_half_extent(self) -> Tuple[float, float]:
+        """Half width/height of the region's axis-aligned bounding box."""
+        cos_a = abs(math.cos(self._angle_rad))
+        sin_a = abs(math.sin(self._angle_rad))
+        width, height = self._size_wh
+        half_w = 0.5 * (width * cos_a + height * sin_a)
+        half_h = 0.5 * (width * sin_a + height * cos_a)
+        return half_w, half_h
+
+    def _window_for(self, shape: Tuple[int, int]) -> Tuple[int, int, int, int]:
+        """Search window ``(r1, r2, c1, c2)`` in patch coordinates."""
+        height, width = shape
+        if self._radius <= 0.0:
+            return (0, height, 0, width)
+        half_w, half_h = self._rotated_half_extent()
+        cy, cx = self._center_xy[1], self._center_xy[0]
+        pad = self._radius
+        r1 = max(0, int(math.floor(cy - half_h - pad)))
+        r2 = min(height, int(math.ceil(cy + half_h + pad)) + 1)
+        c1 = max(0, int(math.floor(cx - half_w - pad)))
+        c2 = min(width, int(math.ceil(cx + half_w + pad)) + 1)
+        return (r1, r2, c1, c2)
+
+    def match(self, patch: np.ndarray) -> Dict[str, Any]:
+        """Locate the region in a patch and report its centre in patch coords."""
+        processed = self._preprocess(patch)
+        r1, r2, c1, c2 = self._window_for(processed.shape[:2])
+        window = processed[r1:r2, c1:c2]
+        if window.size == 0:
+            return self._invalid("empty_search_window")
+
+        found = search_support(
+            window, self._support, self._options,
+            image_space=_CONTROL_REFERENCE_SPACE,
+        )
+        if not found.valid or found.value is None or not found.value.matches:
+            reason = "no_match"
+            if found.diagnostics:
+                reason = str(found.diagnostics.get("reason", reason))
+            return self._invalid(reason)
+
+        best = found.value.matches[0]
+        return {
+            "matched_row": float(r1 + best.center[1]),
+            "matched_col": float(c1 + best.center[0]),
+            "match_score": float(best.score),
+            "valid": bool(best.score >= self._score_threshold),
+            "best_rotation_deg": float(-math.degrees(best.angle_rad)),
+            "reason": "",
+        }
+
+    def _invalid(self, reason: str) -> Dict[str, Any]:
+        return {
+            "matched_row": float(self._center_xy[1]),
+            "matched_col": float(self._center_xy[0]),
+            "match_score": -1.0,
+            "valid": False,
+            "best_rotation_deg": 0.0,
+            "reason": reason,
+        }
+
+
+def reference_box_to_patch(
+    box: Tuple[float, float, float, float, float],
+    *,
+    center: Tuple[float, float],
+    size: Tuple[float, float],
+    angle_deg: float,
+) -> Tuple[float, float, float]:
+    """Map a reference-image control box into straightened-patch coordinates.
+
+    The user draws control regions on the reference image, but
+    :class:`ControlPoint` lives in patch coordinates.  Three quantities cross the
+    frame boundary and each has its own trap:
+
+    * centre — mapped through ``crop_and_straighten``'s matrix, which is
+      **reference -> patch** (the matrix handed to ``cv2.warpAffine``).  Its
+      docstring claims the opposite direction; measured on a taught box, applying
+      it to reference coordinates is what lands on the patch.
+    * size — unchanged, because straightening is a rotation plus a translation.
+      Rescaling here would silently enlarge the support of a rotated box.
+    * angle — the crop already removes the taught box angle, so a feature that is
+      ``a`` degrees from the reference axis is ``a - taught`` degrees from the
+      patch axis.  Getting the sign wrong mirrors every region about the box
+      centre, which still lands on the feature for a 0 degree teaching, so only a
+      rotated test catches it.
+
+    Args:
+        box: ``(center_row, center_col, height, width, angle_deg)`` in the
+            reference image, using the manifest's visually-CCW angle convention.
+        center: Taught box centre, ``(row, col)``.
+        size: Taught box size, ``(height, width)``.
+        angle_deg: Taught box angle in the same convention.
+
+    Returns:
+        ``(center_row, center_col, angle_deg)`` in patch coordinates.
+    """
+    center_row, center_col, _height, _width, box_angle = box
+    matrix = build_inverse_transform(
+        (float(center[0]), float(center[1])),
+        (float(size[0]), float(size[1])),
+        _crop_angle(float(angle_deg)),
+    )
+    x = float(center_col) * matrix[0, 0] + float(center_row) * matrix[0, 1] + matrix[0, 2]
+    y = float(center_col) * matrix[1, 0] + float(center_row) * matrix[1, 1] + matrix[1, 2]
+    return (float(y), float(x), float(box_angle) - float(angle_deg))
 
 
 # =============================================================================
@@ -649,29 +1156,36 @@ class ControlPoint:
 
 
 class MultiPointAlignment(AlignmentStrategy):
-    """Affine-refined alignment using multiple control points.
+    """Control-region refined alignment (rotation + scale + translation).
 
     **Teaching phase:**
       1. User draws a rotated box ROI on the reference image (same as
          :class:`SingleBoxAlignment`).
       2. ``crop_and_straighten`` creates the straightened template.
-      3. User clicks ≥ 3 control points **on the straightened template**.
-      4. Each control point becomes a small :class:`TemplatePoint` for
-         local matching.
+      3. User draws >= 3 rectangular control regions **on the straightened
+         template** (the GUI converts what was drawn on the reference image).
+      4. Each region becomes a small matcher (:class:`ControlPoint`).
 
     **Inspection phase** (single-target only):
-      1. Parent template match → coarse (row, col, rotation).
+      1. Parent template match -> coarse (row, col, rotation).
       2. Rigid crop via ``crop_and_straighten``.
-      3. Match each control point on the rigid-cropped patch.
-      4. Compute 2D affine transform from (ref_pts → matched_pts) via
-         ``cv2.estimateAffinePartial2D``.
-      5. Rewarp the inspection image with the affine-refined matrix.
+      3. Match each control region on the rigid-cropped patch.
+      4. Estimate a similarity from (reference centre -> matched centre) with
+         ``correct_alignment``.
+      5. Rewarp the inspection image with the corrected matrix.
       6. Return the refined patch + M_inv.
 
     .. note::
+       The solver is a **similarity** (rotation + uniform scale + translation),
+       not a general affine, even though the mode is labelled "multiple point
+       affine": a genuine shear is outside the model and is rejected as
+       outliers, which falls back to the rigid patch.  ``AlignResult`` reports
+       that fallback instead of hiding it.
+
+    .. note::
        This strategy is **only applicable to single-target scenarios**.
-       With multiple targets, control-point matches cannot be reliably
-       grouped per instance (matching ambiguity).
+       With multiple targets, region matches cannot be reliably grouped per
+       instance (matching ambiguity).
     """
 
     mode_name = "multi_point"
@@ -680,7 +1194,7 @@ class MultiPointAlignment(AlignmentStrategy):
         super().__init__()
         self._control_points: List[ControlPoint] = []
 
-    # -- control point management ---------------------------------------------
+    # -- control region management --------------------------------------------
 
     @property
     def control_points(self) -> List[ControlPoint]:
@@ -691,28 +1205,57 @@ class MultiPointAlignment(AlignmentStrategy):
         label: str,
         ref_row: float,
         ref_col: float,
-        template_size: int = 40,
+        *,
+        height: Optional[float] = None,
+        width: Optional[float] = None,
+        template_size: Optional[float] = None,
+        angle_deg: float = 0.0,
         preprocessor_data: Optional[Dict[str, Any]] = None,
         match_score_threshold: float = 0.5,
-        angle_range: Tuple[float, float] = (-15.0, 15.0),
+        angle_range: Tuple[float, float] = (-10.0, 10.0),
+        angle_step: float = 1.0,
+        search_radius_px: float = 0.0,
+        use_subpixel: bool = True,
+        algorithm: str = "ncc",
+        metric: str = "use_polarity",
+        min_verify_level: int = 0,
+        mask: Optional[np.ndarray] = None,
     ) -> ControlPoint:
-        """Add a control point (in straightened-template coordinates)."""
+        """Add a rectangular control region in straightened-template coordinates.
+
+        ``template_size`` is the pre-rectangle spelling: it sets both sides, so
+        an existing caller that only knows one side keeps working.
+        """
+        if height is None or width is None:
+            side = float(template_size) if template_size is not None else 40.0
+            height = side if height is None else height
+            width = side if width is None else width
+
         cp = ControlPoint(
             label=label,
-            ref_row=float(ref_row),
-            ref_col=float(ref_col),
-            template_size=template_size,
+            center_row=float(ref_row),
+            center_col=float(ref_col),
+            height=float(height),
+            width=float(width),
+            angle_deg=angle_deg,
             preprocessor_data=preprocessor_data or {"type": "raw"},
             match_score_threshold=match_score_threshold,
             angle_range=angle_range,
+            angle_step=angle_step,
+            search_radius_px=search_radius_px,
+            use_subpixel=use_subpixel,
+            algorithm=algorithm,
+            metric=metric,
+            min_verify_level=min_verify_level,
+            mask=mask,
         )
         if self._template_image is not None:
-            cp.build_template_point(self._template_image)
+            cp.build_matcher(self._template_image)
         self._control_points.append(cp)
         return cp
 
     def remove_control_point(self, label: str) -> bool:
-        """Remove a control point by label. Returns True if found."""
+        """Remove a control region by label. Returns True if found."""
         for i, cp in enumerate(self._control_points):
             if cp.label == label:
                 self._control_points.pop(i)
@@ -724,15 +1267,17 @@ class MultiPointAlignment(AlignmentStrategy):
 
     # -- teaching -------------------------------------------------------------
 
-    def build_all_control_point_templates(self):
-        """(Re-)build TemplatePoint instances for every control point.
+    def build_all_control_matchers(self):
+        """(Re-)build matchers for every control region.
 
-        Call after :meth:`teach` when ``_template_image`` is available.
+        Call after :meth:`teach` when ``_template_image`` is available, and after
+        loading an asset: a restored ``ControlPoint`` carries geometry only, and
+        without a matcher :meth:`align` silently degrades to rigid alignment.
         """
         if self._template_image is None:
             return
         for cp in self._control_points:
-            cp.build_template_point(self._template_image)
+            cp.build_matcher(self._template_image)
 
     # -- inspection -----------------------------------------------------------
 
@@ -744,10 +1289,9 @@ class MultiPointAlignment(AlignmentStrategy):
         rotation_deg: float,
         box_size: Optional[Tuple[float, float]] = None,
     ) -> AlignResult:
-        """Align using coarse parent match + control-point affine refinement.
+        """Align using a coarse parent match plus control-region refinement.
 
-        Falls back to rigid alignment when fewer than 3 control points
-        match successfully.
+        Falls back to rigid alignment when fewer than three regions match.
         """
         # Stage 1: rigid crop (same as SingleBoxAlignment)
         target_angle = self.crop_angle(rotation_deg)
@@ -759,29 +1303,28 @@ class MultiPointAlignment(AlignmentStrategy):
         )
         M_rigid_2x3 = M_rigid_3x3[:2, :]
 
-        # Stage 2: match control points on the rigid patch
         if not self._control_points:
             return AlignResult(patch=rigid_patch, M_inv=M_rigid_2x3)
 
-        src_pts = []  # reference positions in straightened template
-        dst_pts = []  # matched positions in rigid patch
+        src_pts = []  # reference centres in straightened template
+        dst_pts = []  # matched centres in the rigid patch
         control_matches: List[Optional[Tuple[float, float]]] = []
+        fallback_reason = ""
 
         for cp in self._control_points:
-            if cp.template_point is None:
-                control_matches.append(None)
-                continue
-            result = cp.template_point.measure(rigid_patch)
+            result = cp.match(rigid_patch)
             if result.get("valid", False):
                 mr = float(result["matched_row"])
                 mc = float(result["matched_col"])
-                src_pts.append([cp.ref_col, cp.ref_row])  # OpenCV: (x, y) = (col, row)
+                src_pts.append([cp.center_col, cp.center_row])  # OpenCV (x, y)
                 dst_pts.append([mc, mr])
                 control_matches.append((mr, mc))
             else:
                 control_matches.append(None)
+                if not fallback_reason:
+                    fallback_reason = f"{cp.label}: {result.get('reason') or 'below_threshold'}"
 
-        # Stage 3: control-point correction through the shared estimator.
+        # Stage 2: region correction through the shared estimator.
         # ``src_pts`` live in the reference patch, ``dst_pts`` in the rigid
         # patch, so the estimated Q maps reference -> observed.  The correction
         # back to the reference patch is therefore ``Q^-1 @ M_rigid``; the
@@ -826,13 +1369,25 @@ class MultiPointAlignment(AlignmentStrategy):
                     patch=refined_patch,
                     M_inv=M_final,
                     control_matches=control_matches,
+                    alignment_refined=True,
                 )
+            fallback_reason = str(
+                corrected.diagnostics.get("fallback_reason")
+                or "insufficient_inliers"
+            )
+        else:
+            fallback_reason = (
+                fallback_reason
+                or f"only {len(src_pts)}/{len(self._control_points)} control regions matched"
+            )
 
         # Fallback: use rigid result
         return AlignResult(
             patch=rigid_patch,
             M_inv=M_rigid_2x3,
             control_matches=control_matches,
+            alignment_refined=False,
+            alignment_fallback_reason=fallback_reason,
         )
 
     # -- serialization --------------------------------------------------------
@@ -854,7 +1409,6 @@ class MultiPointAlignment(AlignmentStrategy):
                 ControlPoint.from_dict(cp_data)
             )
         return strategy
-
 
 # =============================================================================
 # Alignment helper: compose two 2x3 affine matrices
@@ -1700,3 +2254,35 @@ def _alignment_failure(
     diagnostics = dict(diagnostics)
     diagnostics["fallback_used"] = False
     return invalid(reference_patch, reason, diagnostics)
+
+
+def patch_box_to_reference(
+    box: Tuple[float, float, float, float, float],
+    *,
+    center: Tuple[float, float],
+    size: Tuple[float, float],
+    angle_deg: float,
+) -> Tuple[float, float, float]:
+    """Inverse of :func:`reference_box_to_patch`; used to redraw a saved model.
+
+    Args:
+        box: ``(center_row, center_col, height, width, angle_deg)`` in patch
+            coordinates.
+        center: Taught box centre, ``(row, col)``.
+        size: Taught box size, ``(height, width)``.
+        angle_deg: Taught box angle.
+
+    Returns:
+        ``(center_row, center_col, angle_deg)`` in reference-image coordinates.
+    """
+    from measure.rectify import build_forward_transform
+
+    center_row, center_col, _height, _width, box_angle = box
+    matrix = build_forward_transform(
+        (float(center[0]), float(center[1])),
+        (float(size[0]), float(size[1])),
+        _crop_angle(float(angle_deg)),
+    )
+    x = float(center_col) * matrix[0, 0] + float(center_row) * matrix[0, 1] + matrix[0, 2]
+    y = float(center_col) * matrix[1, 0] + float(center_row) * matrix[1, 1] + matrix[1, 2]
+    return (float(y), float(x), float(box_angle) + float(angle_deg))

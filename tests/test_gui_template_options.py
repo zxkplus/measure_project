@@ -46,51 +46,78 @@ def _roi_state(center_row, center_col, height, width, angle_deg=0.0):
     }
 
 
-def test_roi_covering_the_template_reports_no_issue():
+def test_centre_inside_the_box_reports_no_issue():
     state = _roi_state(150.0, 200.0, 300.0, 400.0)
     assert template_roi_issues(state, click_col=200.0, click_row=150.0,
                                template_size=80.0) == []
 
 
-def test_roi_clipping_the_left_side_is_reported():
-    # 120 px wide box, click 40 px left of centre, template needs 40 px either
-    # side -> only 20 px of room remains on the left.
+def test_centre_outside_the_box_is_reported():
+    # 120 px wide box centred at col 200 (half width 60); a click at col 270 is
+    # 70 px right of the centre, i.e. 10 px beyond the right edge.
     state = _roi_state(150.0, 200.0, 300.0, 120.0)
-    issues = template_roi_issues(state, click_col=160.0, click_row=150.0,
+    issues = template_roi_issues(state, click_col=270.0, click_row=150.0,
                                  template_size=80.0)
-    sides = {issue["side"] for issue in issues}
-    assert sides == {"left"}
-    assert issues[0]["available"] == pytest.approx(20.0)
-    assert issues[0]["required"] == pytest.approx(40.0)
+    assert {issue["side"] for issue in issues} == {"right"}
+    assert issues[0]["available"] == pytest.approx(-10.0)
 
 
-def test_missing_roi_state_is_not_an_error():
-    assert template_roi_issues({}, click_col=0.0, click_row=0.0, template_size=80.0) == []
+def test_square_template_in_a_rectangular_box_is_legal():
+    """The false positive that raised a warning on every save.
+
+    The support is ``int(max(height, width))`` square by construction, so a
+    831.8 x 828.1 box can never contain it on the short axis (1.45 px overhang per
+    side). Stage 1 correlates against the whole frame, so that overhang clips
+    nothing and must not be reported.
+    """
+    state = _roi_state(1234.7559356652177, 1040.6700833865045,
+                       831.7970341941377, 828.100158486608,
+                       angle_deg=5.298565069899924)
+    assert template_roi_issues(
+        state, click_col=1040.6700833865045, click_row=1234.7559356652177,
+        template_size=831.0, image_shape=(2000, 2000)) == []
 
 
 def test_box_equal_to_the_template_is_legal():
     # Mirrors the 007 localization model: a 309.55 px box rotated 47.25 deg with
-    # a 309 px template. The box *is* the patch, so equal size is legal; only a
-    # box that cannot contain the template is a problem.
+    # a 309 px template.
     state = _roi_state(1392.96, 1298.99, 309.55, 309.55, angle_deg=47.2457)
     assert template_roi_issues(state, click_col=1298.99, click_row=1392.96,
                                template_size=309.0) == []
 
 
 def test_rotated_box_is_checked_in_its_own_frame():
-    # A click 145 px below the centre of a 100 x 300 box:
-    #   unrotated -> it eats the vertical room (5 px left, template needs 8)
-    #   rotated 90 deg -> that offset becomes horizontal (right, 95 px short)
-    # An axis-aligned bounding box would hide the second case entirely.
+    # A 300 x 100 box, click 60 px to the right of centre: outside the unrotated
+    # box (half width is 50) but inside it once the box is rotated 90 degrees
+    # (that offset becomes vertical, where the half extent is 150).
     unrotated = _roi_state(100.0, 100.0, 300.0, 100.0, angle_deg=0.0)
     rotated = _roi_state(100.0, 100.0, 300.0, 100.0, angle_deg=90.0)
 
-    bottom = template_roi_issues(unrotated, click_col=100.0, click_row=245.0,
+    outside = template_roi_issues(unrotated, click_col=160.0, click_row=100.0,
+                                  template_size=16.0)
+    inside = template_roi_issues(rotated, click_col=160.0, click_row=100.0,
                                  template_size=16.0)
-    right = template_roi_issues(rotated, click_col=100.0, click_row=245.0,
-                                template_size=16.0)
-    assert {issue["side"] for issue in bottom} == {"bottom"}
-    assert {issue["side"] for issue in right} == {"right"}
+    assert {issue["side"] for issue in outside} == {"right"}
+    assert inside == []
+
+
+def test_template_hanging_over_the_reference_image_is_reported():
+    """The genuine truncation case: TemplatePoint clamps its crop to the image."""
+    state = _roi_state(20.0, 20.0, 200.0, 200.0)
+    issues = template_roi_issues(state, click_col=20.0, click_row=20.0,
+                                 template_size=80.0, image_shape=(200, 200))
+    assert {issue["side"] for issue in issues} == {"left", "top"}
+    assert issues[0]["message"].startswith("模板会超出参考图")
+
+
+def test_image_bounds_are_optional():
+    state = _roi_state(20.0, 20.0, 200.0, 200.0)
+    assert template_roi_issues(state, click_col=20.0, click_row=20.0,
+                               template_size=80.0) == []
+
+
+def test_missing_roi_state_is_not_an_error():
+    assert template_roi_issues({}, click_col=0.0, click_row=0.0, template_size=80.0) == []
 
 
 # ----------------------------------------------------------------------

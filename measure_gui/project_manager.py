@@ -314,14 +314,41 @@ class ProjectManager:
                     # (fixed_roi/none); display it truthfully instead of letting
                     # the readonly combobox show an unrelated option.
                     app.tool_panel.show_external_alignment_mode(alignment_mode)
+                    # Show the widget set that belongs to the loaded mode; without
+                    # this a multi-point model opens with its control-region list
+                    # hidden, so the regions look lost even though they loaded.
+                    app.tool_panel.set_alignment_form()
         
-                    # Restore control points if multi-point
+                    # Restore control regions if multi-point.  The model stores
+                    # them in patch coordinates; the canvas draws the reference
+                    # image, so they are converted back here (the ROI is already
+                    # set, and that is what the conversion needs).
                     if alignment_mode == "multi_point":
                         cps = (ProjectManager._control_points(model)
                                or roi.get("control_points") or [])
                         if cps:
-                            points = [(cp["row"], cp["col"]) for cp in cps]
-                            app._ref_canvas.set_control_points(points)
+                            alignment = getattr(app._workflow, "alignment", None)
+                            geometry = None
+                            if alignment is not None and alignment.box_center is not None:
+                                geometry = (alignment.box_center, alignment.box_size,
+                                            float(alignment.box_angle_deg))
+                            else:
+                                canvas_roi = app._ref_canvas.roi_center
+                                if canvas_roi is not None:
+                                    geometry = ((canvas_roi[0], canvas_roi[1]),
+                                                app._ref_canvas.roi_size,
+                                                app._ref_canvas.roi_angle)
+                            boxes = [ProjectManager._control_box_to_reference(
+                                cp, geometry[0], geometry[1], geometry[2])
+                                for cp in cps] if geometry is not None else []
+                            app._ref_canvas.set_control_boxes(boxes)
+                            # The model list is authoritative and already in the
+                            # frame the engine matches in: keep it as-is so a save
+                            # does not round-trip the geometry through the canvas.
+                            app._control_boxes = [
+                                ProjectManager._control_box_from_model(cp) for cp in cps
+                            ]
+                            app.tool_panel.set_control_boxes(app._control_boxes)
         
                 # Restore ref canvas view state
                 ref_state = view.get("ref_canvas_state") or manifest.get(
@@ -557,10 +584,62 @@ class ProjectManager:
 
     @staticmethod
     def _control_points(model: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Control points stored in the model asset's ROI state."""
+        """Control regions stored in the model asset's ROI state."""
         roi_state = (model.get("alignment") or {}).get("roi_state") or {}
         points = roi_state.get("control_points") or []
         return list(points)
+
+    @staticmethod
+    def _control_box_from_model(cp: Dict[str, Any]) -> Dict[str, Any]:
+        """Model control region (patch frame) → the app's region mapping.
+
+        Accepts the pre-rectangle spelling as well (a point plus one side), so
+        models saved by an older build reopen as square regions instead of
+        failing to load.
+        """
+        if "height" in cp or "width" in cp:
+            height = float(cp.get("height", cp.get("width", 40.0)))
+            width = float(cp.get("width", cp.get("height", 40.0)))
+            row = float(cp.get("center_row", cp.get("ref_row", 0.0)))
+            col = float(cp.get("center_col", cp.get("ref_col", 0.0)))
+        else:
+            height = width = float(cp.get("template_size", 40.0))
+            row = float(cp.get("ref_row", cp.get("center_row", 0.0)))
+            col = float(cp.get("ref_col", cp.get("center_col", 0.0)))
+        return {
+            "label": str(cp.get("label", "cp")),
+            "center_row": row,
+            "center_col": col,
+            "height": height,
+            "width": width,
+            "angle_deg": float(cp.get("angle_deg", 0.0)),
+            "match_score_threshold": float(cp.get("match_score_threshold", 0.5)),
+            "angle_range": tuple(cp.get("angle_range", (-10.0, 10.0))),
+            "angle_step": float(cp.get("angle_step", 1.0)),
+            "search_radius_px": float(cp.get("search_radius_px", 0.0)),
+            "use_subpixel": bool(cp.get("use_subpixel", True)),
+            "preprocessor_data": dict(cp.get("preprocessor_data", {"type": "raw"})),
+            "mask": cp.get("mask"),
+        }
+
+    @staticmethod
+    def _control_box_to_reference(cp: Dict[str, Any], roi_center, roi_size,
+                                  roi_angle) -> Dict[str, Any]:
+        """Model control region (patch frame) → reference frame for drawing."""
+        from measure.alignment import patch_box_to_reference
+
+        if roi_center is None:
+            return ProjectManager._control_box_from_model(cp)
+        box = ProjectManager._control_box_from_model(cp)
+        row, col, angle = patch_box_to_reference(
+            (box["center_row"], box["center_col"], box["height"], box["width"],
+             box["angle_deg"]),
+            center=(roi_center[0], roi_center[1]),
+            size=(roi_size[0], roi_size[1]),
+            angle_deg=roi_angle,
+        )
+        box.update(center_row=row, center_col=col, angle_deg=angle)
+        return box
 
     @staticmethod
     def _matching_from_model(model: Dict[str, Any]) -> Optional[Dict[str, Any]]:

@@ -160,7 +160,7 @@ class _ImageView(ttk.Frame):
         out_w = max(1, int(round((x1 - x0) * self._scale)))
         out_h = max(1, int(round((y1 - y0) * self._scale)))
         disp = cv2.resize(region, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
-        self._photo = cv2_to_tk(disp)
+        self._photo = cv2_to_tk(disp, master=self._canvas)
         # Centre the image when it is smaller than the canvas; when zoomed past
         # the viewport both terms clamp to 0 and the pan offset takes over.
         draw_x = max(0.0, (cw - out_w) / 2.0)

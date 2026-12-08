@@ -499,7 +499,7 @@ class TemplateView(tk.Frame):
             disp = cv2.cvtColor(self._display_image, cv2.COLOR_GRAY2BGR)
         else:
             disp = self._display_image
-        self._photo = cv2_to_tk(disp)
+        self._photo = cv2_to_tk(disp, master=self._canvas)
         self._canvas.create_image(self._offset_x, self._offset_y,
                                   anchor=tk.NW, image=self._photo)
 

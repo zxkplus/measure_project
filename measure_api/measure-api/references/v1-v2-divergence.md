@@ -183,6 +183,30 @@ Both sides compute `ellipticity` / `sampled_diameter_spread` with the same formu
 roundness. If a customer acceptance criterion involves roundness, confirm which definition
 is intended.
 
+### Multi-point alignment: engine/GUI only, and its control units are rectangles
+
+`MultiPointAlignment` (`alignment.mode == "multi_point"`) has **no v2 equivalent**:
+`legacy_conversion` refuses it with `unsupported_multi_point` and `gui_conversion` records
+`"GUI affine control composition is not translated"`. It is therefore not covered by any
+v1/v2 parity claim.
+
+Two facts to carry into any future port:
+
+- **The mode name overstates the solver.** `correct_alignment` is called with
+  `SimilarityOptions`, so the correction is a similarity (rotation + uniform scale +
+  translation). Measured on a synthetic part: a 3 % uniform scale, a 2° rotation and a 4 px
+  shift are all absorbed; a 3 % **shear** is rejected as outliers and falls back to the rigid
+  patch. `AlignResult.alignment_refined` / `TargetResult.meta.alignment_refined` now report
+  that fallback instead of hiding it.
+- **A control unit is a rotated rectangle in straightened-patch coordinates**
+  (`ControlPoint.height/width/angle_deg`), not the old point + fixed 40 px square. Each region
+  is matched by `measure.alignment._ControlRegionMatcher` over the shared
+  `template_search.search_support` kernel, with the pose grid **centred on the region's own
+  angle** — a zero-centred grid on a rotated region scores ~0.46 instead of ~0.94 and can
+  settle on a false peak tens of pixels away. Models written before this change store
+  `ref_row`/`ref_col`/`template_size` and are restored as square, unrotated regions, so old
+  assets keep behaving as they did. See [`docs/multi-point-alignment.md`](../../../docs/multi-point-alignment.md).
+
 ### Segment geometry that now exists in both (**not** a divergence)
 
 `TwoLinesDistance` used to be v1-only: v2 had no geometry operation for it, so a model that

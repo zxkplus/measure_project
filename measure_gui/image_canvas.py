@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from enum import Enum, auto
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -33,6 +33,11 @@ class CanvasMode(Enum):
     BROWSE = auto()
     DRAW_ROI = auto()
     DRAW_CONTROL_POINTS = auto()
+    #: Draw rectangular control *regions* (multi-point alignment).  Separate from
+    #: ``DRAW_CONTROL_POINTS`` because that mode is still used by the calibration
+    #: dialog to place symmetric-control-point corners, and its click-to-add
+    #: behaviour must not change underneath it.
+    DRAW_CONTROL_BOXES = auto()
     VIEW_RESULT = auto()
 
 
@@ -53,6 +58,9 @@ class ImageCanvas(tk.Frame):
     ZOOM_DEBOUNCE_MS = 80      # ms between zoom redraws (prevents UI freeze from rapid scrolling)
     HANDLE_RADIUS = 6          # pixel radius of control handles on canvas
     ROTATE_HANDLE_OFFSET = 30  # pixels from top edge midpoint on canvas
+    #: Smallest control region the canvas will commit, in image pixels.  Below
+    #: this the drawn rectangle is a stray click, not an attempt at a region.
+    MIN_CONTROL_BOX_PX = 8.0
 
     def __init__(
         self,
@@ -115,6 +123,22 @@ class ImageCanvas(tk.Frame):
         self.on_control_points_confirmed: Optional[Callable] = None
         # Signature: (points: List[Tuple[float, float]]) -> None
 
+        # Control *regions* (DRAW_CONTROL_BOXES mode, multi-point alignment).
+        # Kept in reference-image coordinates: this canvas only ever knows the
+        # image it displays.  The app converts to straightened-patch coordinates
+        # when it builds the model (see measure.alignment.reference_box_to_patch).
+        self._control_boxes: List[Dict[str, float]] = []
+        self._cb_items: List[int] = []
+        self._cb_draft: Optional[Dict[str, float]] = None
+        self._cb_drag_idx: int = -1
+        self._cb_drag_origin: Optional[Tuple[float, float]] = None
+        self.on_control_boxes_changed: Optional[Callable] = None
+        # Signature: (boxes: List[Dict[str, float]]) -> None
+        self.on_control_boxes_confirmed: Optional[Callable] = None
+        # Signature: (boxes: List[Dict[str, float]]) -> None
+        self.on_control_box_selected: Optional[Callable] = None
+        # Signature: (index: int) -> None
+
         # Build UI
         self._build_ui(bg)
 
@@ -171,6 +195,9 @@ class ImageCanvas(tk.Frame):
             self._canvas.config(cursor="tcross")
             self._clear_control_point_items()
             self._redraw_control_points()
+        elif mode == CanvasMode.DRAW_CONTROL_BOXES:
+            self._canvas.config(cursor="tcross")
+            self._redraw_control_boxes()
         elif mode == CanvasMode.BROWSE:
             self._canvas.config(cursor="")
         elif mode == CanvasMode.VIEW_RESULT:
@@ -213,17 +240,26 @@ class ImageCanvas(tk.Frame):
         self._notify_roi_changed()
 
     def confirm_roi(self):
-        """Confirm the current ROI (locks it)."""
+        """Confirm the current ROI (locks it).
+
+        The mode afterwards belongs to the listener: multi-point teaching switches
+        straight to control-region drawing, and the old unconditional jump to
+        ``BROWSE`` here silently undid that switch (the user then panned instead
+        of drawing regions).  ``BROWSE`` remains the default when the listener
+        does not choose a mode.
+        """
         if self._roi_center is not None:
             self._roi_confirmed = True
             self._redraw_roi()
+            mode_before = self._mode
             if self.on_roi_confirmed:
                 self.on_roi_confirmed(
                     self._roi_center[0], self._roi_center[1],
                     self._roi_size[0], self._roi_size[1],
                     self._roi_angle,
                 )
-            self.set_mode(CanvasMode.BROWSE)
+            if self._mode == mode_before:
+                self.set_mode(CanvasMode.BROWSE)
 
     def reset_roi(self):
         """Clear the ROI."""
@@ -262,6 +298,133 @@ class ImageCanvas(tk.Frame):
     def _notify_control_points(self):
         if self.on_control_points_changed:
             self.on_control_points_changed(list(self._control_points))
+
+    # -- control regions (rectangles) -----------------------------------------
+
+    def get_control_boxes(self) -> List[dict]:
+        """Return the control regions in reference-image coordinates."""
+        return [dict(box) for box in self._control_boxes]
+
+    def set_control_boxes(self, boxes: List[dict]):
+        """Replace the control regions, e.g. when loading a project.
+
+        Each box is a mapping with ``center_row``, ``center_col``, ``height``,
+        ``width`` and optionally ``angle_deg``.
+        """
+        self._control_boxes = [self._normalise_box(box) for box in boxes]
+        self._clear_control_box_items()
+        self._redraw_control_boxes()
+        self._notify_control_boxes()
+
+    def add_control_box(self, box: dict):
+        """Append one control region and repaint."""
+        self._control_boxes.append(self._normalise_box(box))
+        self._clear_control_box_items()
+        self._redraw_control_boxes()
+        self._notify_control_boxes()
+
+    def remove_control_box(self, index: int) -> bool:
+        """Remove the control region at ``index``. Returns True when removed."""
+        if not (0 <= index < len(self._control_boxes)):
+            return False
+        self._control_boxes.pop(index)
+        self._clear_control_box_items()
+        self._redraw_control_boxes()
+        self._notify_control_boxes()
+        return True
+
+    def clear_control_boxes(self):
+        """Remove every control region."""
+        self._control_boxes.clear()
+        self._cb_draft = None
+        self._clear_control_box_items()
+        self._notify_control_boxes()
+
+    def confirm_control_boxes(self):
+        """Finish placing regions and notify the listener."""
+        if self.on_control_boxes_confirmed and self._control_boxes:
+            self.on_control_boxes_confirmed(self.get_control_boxes())
+
+    @staticmethod
+    def _normalise_box(box: dict) -> Dict[str, Any]:
+        """Coerce the geometry of one box mapping, keeping everything else.
+
+        The mask payload and per-region matching parameters travel in the same
+        mapping; rebuilding it from the five drawn fields would silently drop them
+        every time the canvas round-tripped the list.
+        """
+        data = dict(box)
+        data.update(
+            center_row=float(box.get("center_row", box.get("ref_row", 0.0))),
+            center_col=float(box.get("center_col", box.get("ref_col", 0.0))),
+            height=float(box.get("height", box.get("template_size", 40.0))),
+            width=float(box.get("width", box.get("template_size", 40.0))),
+            angle_deg=float(box.get("angle_deg", 0.0)),
+        )
+        return data
+
+    def _notify_control_boxes(self):
+        if self.on_control_boxes_changed:
+            self.on_control_boxes_changed(self.get_control_boxes())
+
+    def _clear_control_box_items(self):
+        for item_id in self._cb_items:
+            self._canvas.delete(item_id)
+        self._cb_items.clear()
+
+    def _redraw_control_boxes(self):
+        """Draw committed regions plus the in-progress draft."""
+        self._clear_control_box_items()
+        boxes = list(self._control_boxes)
+        if self._cb_draft is not None:
+            boxes = boxes + [self._cb_draft]
+        for index, box in enumerate(boxes):
+            is_draft = self._cb_draft is not None and index == len(boxes) - 1
+            self._draw_control_box(box, index, is_draft)
+
+    def _draw_control_box(self, box: dict, index: int, draft: bool = False):
+        """Draw one region: outline, index label and centre cross."""
+        color = "#FFD400" if draft else _CP_COLORS[index % len(_CP_COLORS)]
+        row, col = box["center_row"], box["center_col"]
+        h, w = box["height"], box["width"]
+        # Same convention as _redraw_roi: box angle is CCW+, the corner helper
+        # takes the opposite sign.
+        corners = compute_rotated_box_corners((row, col), (h, w),
+                                              -float(box.get("angle_deg", 0.0)))
+        flat = []
+        for r, c in corners:
+            cx, cy = self._img_to_canvas(r, c)
+            flat.extend([cx, cy])
+        self._cb_items.append(self._canvas.create_polygon(
+            flat, outline=color, fill="", width=2,
+            dash=(4, 3) if draft else None,
+        ))
+        cx, cy = self._img_to_canvas(row, col)
+        self._cb_items.append(self._canvas.create_line(
+            cx - 4, cy, cx + 4, cy, cx, cy - 4, cx, cy + 4, fill=color, width=1,
+        ))
+        self._cb_items.append(self._canvas.create_text(
+            cx + 6, cy - 6, text=f"cp{index}", fill=color, anchor=tk.NW,
+            font=("TkDefaultFont", 9, "bold"),
+        ))
+
+    def _hit_test_control_box(self, canvas_x: float, canvas_y: float) -> int:
+        """Return the index of the region under the cursor, or -1."""
+        row, col = self._canvas_to_img(canvas_x, canvas_y)
+        for index, box in enumerate(self._control_boxes):
+            cy, cx = box["center_row"], box["center_col"]
+            # Axis-aligned test in the object's own rotated frame: a rotated
+            # region is not its bounding box, and accepting the bbox would let a
+            # click in the gap delete the wrong region.
+            theta = np.deg2rad(float(box.get("angle_deg", 0.0)))
+            dx = col - cx
+            dy = row - cy
+            local_x = dx * np.cos(theta) - dy * np.sin(theta)
+            local_y = dx * np.sin(theta) + dy * np.cos(theta)
+            if (abs(local_x) <= box["width"] / 2.0
+                    and abs(local_y) <= box["height"] / 2.0):
+                return index
+        return -1
 
     def get_view_state(self) -> dict:
         """Serialize zoom/pan state for project saving.
@@ -390,7 +553,7 @@ class ImageCanvas(tk.Frame):
                                             interpolation=cv2.INTER_NEAREST)
 
         # Convert to PhotoImage
-        self._photo = cv2_to_tk(self._display_image)
+        self._photo = cv2_to_tk(self._display_image, master=self._canvas)
 
         # Update or create image item
         if self._img_item is None:
@@ -405,6 +568,10 @@ class ImageCanvas(tk.Frame):
         # Redraw ROI
         if self._roi_center is not None:
             self._redraw_roi()
+
+        # Redraw control regions (multi-point alignment)
+        if self._control_boxes or self._cb_draft is not None:
+            self._redraw_control_boxes()
 
         # Redraw control points
         if self._cp_items:
@@ -576,7 +743,7 @@ class ImageCanvas(tk.Frame):
         return -1
 
     def _on_right_click(self, event):
-        """Right click: delete a control point under the cursor."""
+        """Right click: delete a control point / control region under the cursor."""
         if self._mode == CanvasMode.DRAW_CONTROL_POINTS:
             idx = self._hit_test_control_point(event.x, event.y)
             if idx >= 0:
@@ -584,6 +751,10 @@ class ImageCanvas(tk.Frame):
                 self._clear_control_point_items()
                 self._redraw_control_points()
                 self._notify_control_points()
+        elif self._mode == CanvasMode.DRAW_CONTROL_BOXES:
+            idx = self._hit_test_control_box(event.x, event.y)
+            if idx >= 0:
+                self.remove_control_box(idx)
 
     def _update_title(self):
         """Update the window title for standalone use."""
@@ -617,6 +788,36 @@ class ImageCanvas(tk.Frame):
                     self._clear_control_point_items()
                     self._redraw_control_points()
                     self._notify_control_points()
+
+        elif self._mode == CanvasMode.DRAW_CONTROL_BOXES:
+            row, col = self._canvas_to_img(event.x, event.y)
+            if self._image is None:
+                return
+            h, w = self._image.shape[:2]
+            row = max(0.0, min(float(row), h - 1.0))
+            col = max(0.0, min(float(col), w - 1.0))
+
+            hit_idx = self._hit_test_control_box(event.x, event.y)
+            if hit_idx >= 0:
+                # Drag an existing region instead of starting a new one, so a
+                # misplaced box can be nudged without deleting and redrawing it.
+                self._cb_drag_idx = hit_idx
+                self._cb_drag_origin = (row, col)
+                self._drag_start = (event.x, event.y)
+                self._drag_what = "cb_move"
+                if self.on_control_box_selected:
+                    self.on_control_box_selected(hit_idx)
+                return
+
+            # Start a new axis-aligned region; the drag defines the diagonal.
+            self._cb_draft = {
+                "center_row": row, "center_col": col,
+                "height": 0.0, "width": 0.0, "angle_deg": 0.0,
+                "_anchor_row": row, "_anchor_col": col,
+            }
+            self._drag_start = (event.x, event.y)
+            self._drag_what = "cb_draw"
+            self._redraw_control_boxes()
 
         elif self._mode == CanvasMode.DRAW_ROI:
             # Check if clicking on a handle
@@ -690,6 +891,34 @@ class ImageCanvas(tk.Frame):
             self._redraw_control_points()
             self._notify_control_points()
 
+        elif self._drag_what == "cb_draw" and self._cb_draft is not None:
+            row, col = self._canvas_to_img(event.x, event.y)
+            if self._image is not None:
+                h, w = self._image.shape[:2]
+                row = max(0.0, min(row, h - 1.0))
+                col = max(0.0, min(col, w - 1.0))
+            anchor_row = self._cb_draft["_anchor_row"]
+            anchor_col = self._cb_draft["_anchor_col"]
+            self._cb_draft["center_row"] = (anchor_row + row) / 2.0
+            self._cb_draft["center_col"] = (anchor_col + col) / 2.0
+            self._cb_draft["height"] = abs(row - anchor_row)
+            self._cb_draft["width"] = abs(col - anchor_col)
+            self._redraw_control_boxes()
+
+        elif self._drag_what == "cb_move" and self._cb_drag_idx >= 0:
+            row, col = self._canvas_to_img(event.x, event.y)
+            if self._image is not None:
+                h, w = self._image.shape[:2]
+                row = max(0.0, min(row, h - 1.0))
+                col = max(0.0, min(col, w - 1.0))
+            origin_row, origin_col = self._cb_drag_origin or (row, col)
+            box = self._control_boxes[self._cb_drag_idx]
+            box["center_row"] += row - origin_row
+            box["center_col"] += col - origin_col
+            self._cb_drag_origin = (row, col)
+            self._drag_start = (event.x, event.y)
+            self._redraw_control_boxes()
+
         elif self._drag_what == "move" and self._roi_center is not None:
             row, col = self._canvas_to_img(event.x, event.y)
             self._roi_center = (row, col)
@@ -742,18 +971,42 @@ class ImageCanvas(tk.Frame):
 
     def _on_mouse_up(self, event):
         """Handle mouse button release."""
+        if self._drag_what == "cb_draw" and self._cb_draft is not None:
+            draft = self._cb_draft
+            self._cb_draft = None
+            tall_enough = draft["height"] >= self.MIN_CONTROL_BOX_PX
+            wide_enough = draft["width"] >= self.MIN_CONTROL_BOX_PX
+            if tall_enough and wide_enough:
+                self._control_boxes.append({
+                    "center_row": float(draft["center_row"]),
+                    "center_col": float(draft["center_col"]),
+                    "height": float(draft["height"]),
+                    "width": float(draft["width"]),
+                    "angle_deg": float(draft.get("angle_deg", 0.0)),
+                })
+            self._redraw_control_boxes()
+            if tall_enough and wide_enough:
+                self._notify_control_boxes()
+
+        elif self._drag_what == "cb_move" and self._cb_drag_idx >= 0:
+            self._notify_control_boxes()
+
         if self._drag_what and self._drag_what != "pan":
             pass  # Finished drawing/editing
         self._drag_start = None
         self._drag_what = None
         self._cp_drag_idx = -1
+        self._cb_drag_idx = -1
+        self._cb_drag_origin = None
 
     def _on_double_click(self, event):
-        """Double click: confirm ROI or control points, or zoom to fit."""
+        """Double click: confirm ROI/control regions, or zoom to fit."""
         if self._mode == CanvasMode.DRAW_ROI and self._roi_center is not None:
             self.confirm_roi()
         elif self._mode == CanvasMode.DRAW_CONTROL_POINTS:
             self.confirm_control_points()
+        elif self._mode == CanvasMode.DRAW_CONTROL_BOXES:
+            self.confirm_control_boxes()
         elif self._mode == CanvasMode.BROWSE:
             self.zoom_to_fit()
 

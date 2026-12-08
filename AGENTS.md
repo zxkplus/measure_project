@@ -109,6 +109,16 @@ and 3.0 assets load unchanged. Detector-based localisation (`alignment.mode == "
 no template cache and records the detector's identity in `roi_state.model_ref`; the detector
 itself is injected at run time, so `measure/` never imports torch.
 
+Multi-point alignment (`alignment.mode == "multi_point"`) stores its control units as
+**rectangles** in `alignment.roi_state.control_points` — `center_row`/`center_col`,
+`height`/`width`, `angle_deg`, each with its own score threshold, angle range, search radius
+and preprocessing, plus an optional inclusion mask painted on the support — expressed in
+**straightened-patch** coordinates (use
+`measure.alignment.reference_box_to_patch` when converting what the operator drew). The solver
+is a *similarity*, not a general affine, and it degrades to the rigid patch when fewer than
+three regions match; `AlignResult.alignment_refined` reports that. Rules, parameter semantics
+and failure modes: [`docs/multi-point-alignment.md`](docs/multi-point-alignment.md).
+
 The `measure/` package consolidates all measurement-related code into a single, portable module. It includes:
 - **Core utilities**: constants, signal processing, coordinate transforms, visualization
 - **1D measurement**: Halcon-style 1D edge detection
@@ -180,6 +190,16 @@ Fix the configuration: widen the ROI to at least `click ± half` (incident:
 `x1 ≤ 70`). Do not loosen the distance tolerance and do not move the click
 points away from the physical feature — the reference distance is defined by
 them.
+
+**Do not confuse that with the teach box.** `TemplatePoint` crops its support
+from the *reference image* and stage 1 correlates against the whole frame, so the
+taught box does not clip the search. The GUI's `template_roi_issues()` therefore
+checks only (a) the template centre lies inside the taught box and (b) the square
+support fits inside the reference image. It must **not** require a rectangular
+box to contain the square support: the support side is `int(max(h, w))` by
+construction, so every non-square box is narrower on the short axis (a
+831.8 x 828.1 box overhangs 1.45 px per side) and that check fired on every save
+until it was removed.
 
 ## Coding Style & Naming Conventions
 

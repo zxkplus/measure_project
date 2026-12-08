@@ -133,6 +133,13 @@ class _RecordingToolPanel:
     def set_template_created(self, flag):
         self.calls.append(("set_template_created", bool(flag)))
 
+    def set_alignment_form(self):
+        """No-op: the stub records mode changes, it does not lay widgets out."""
+        self.calls.append(("set_alignment_form",))
+
+    def set_control_boxes(self, boxes):
+        self.calls.append(("set_control_boxes", len(boxes)))
+
 
 class _Var:
     """Minimal tkinter.StringVar replacement."""

@@ -36,6 +36,9 @@ from measure.alignment import (
     ObbAlignment,
     SingleBoxAlignment,
     _crop_angle,
+    decode_region_mask,
+    patch_box_to_reference,
+    reference_box_to_patch,
 )
 from .calibration_dialog import CalibrationDialog
 from .image_canvas import CanvasMode, ImageCanvas
@@ -57,32 +60,42 @@ _SIDE_LABELS = {"left": "左侧", "right": "右侧", "top": "上侧", "bottom": 
 
 def template_roi_issues(roi_state: Dict[str, Any], click_col: float,
                         click_row: float, template_size: float,
-                        margin: float = 0.0) -> List[Dict[str, Any]]:
-    """Return box-containment issues for a taught template (empty when it fits).
+                        margin: float = 0.0,
+                        image_shape: Optional[tuple] = None) -> List[Dict[str, Any]]:
+    """Return placement issues for a taught template (empty when it is usable).
 
-    The GUI box is the **patch** the engine crops and straightens, not a search
-    region: ``MultiTargetWorkflow`` matches on the whole frame
-    (``template_point.measure(inspection_image)``), so there is nothing for the
-    box to clip. What the box must do is contain the template support — a box
-    smaller than the template yields a straightened patch smaller than the
-    template, and the stage-2 measurement fails or shifts.
+    Two things actually matter, and neither is "the box must contain the square
+    support":
 
-    The test therefore runs in the box's own frame (the click is rotated into
-    box-local coordinates). Using the axis-aligned bounding box instead would
-    over-state the available room by up to ``|cos| + |sin|`` (≈1.41x at 45°)
-    and hide real clipping.
+    1. the template centre must lie inside the box, or the patch is not centred on
+       the feature the template correlates against;
+    2. the square support must fit inside the reference image, because
+       :class:`~measure.measure_template.TemplatePoint` clamps its crop to the
+       image — a support hanging over the edge is silently truncated, so the
+       template used at run time is smaller than the one configured.
+
+    "Box smaller than the square template" is deliberately **not** an issue. The
+    support is ``int(max(height, width))`` square by construction, so every
+    non-square box is narrower than it on the short axis (a 831.8 x 828.1 box
+    overhangs by 1.45 px per side and used to raise a warning on every save), while
+    stage 1 correlates against the whole frame — ``MultiTargetWorkflow`` calls
+    ``template_point.measure(inspection_image)`` with no search region — so the
+    patch size cannot clip the search. The genuine "template does not fit the
+    search area" case is :func:`measure.check_support_fits_search_area`, which the
+    GUI reports separately.
 
     Args:
         roi_state: ``_get_roi_state()`` payload (centre, size, angle in degrees).
         click_col: Taught template centre column.
         click_row: Taught template centre row.
         template_size: Square template side length in pixels.
-        margin: Extra clearance required on each side (0 keeps "box == template"
-            legal; use a positive value only to flag tight-but-fitting boxes).
+        margin: Extra clearance required around the click inside the box.
+        image_shape: ``(height, width)`` of the reference image; when omitted the
+            image-bounds check is skipped.
 
     Returns:
-        Issue dicts with ``side``, ``available`` (room left on that side of the
-        click), ``required`` (template half size + margin) and ``message``.
+        Issue dicts with ``side``, ``available`` (room left, may be negative),
+        ``required`` and a human-readable ``message``.
     """
     if not roi_state:
         return []
@@ -97,28 +110,55 @@ def template_roi_issues(roi_state: Dict[str, Any], click_col: float,
     dy = click_row - center_row
     local_x = dx * np.cos(angle) + dy * np.sin(angle)
     local_y = -dx * np.sin(angle) + dy * np.cos(angle)
-    half = float(template_size) / 2.0 + float(margin)
+    clearance = float(margin)
 
     issues: List[Dict[str, Any]] = []
+
+    # 1) The click point must be inside the box, checked in the box's own frame:
+    # an axis-aligned bounding box would over-state the room by up to
+    # ``|cos| + |sin|`` (about 1.41x at 45 degrees) and hide a real miss.
     for side, occupied, limit in (
         ("left", -local_x, width / 2.0),
         ("right", local_x, width / 2.0),
         ("top", -local_y, height / 2.0),
         ("bottom", local_y, height / 2.0),
     ):
-        available = limit - occupied
-        if available + 1e-9 < half:
+        room = limit - occupied
+        if room + 1e-9 < clearance:
             issues.append({
                 "side": side,
-                "available": available,
-                "required": half,
+                "available": room,
+                "required": clearance,
                 "message": (
-                    f"框的{_SIDE_LABELS[side]}只剩 {available:.1f} px，"
-                    f"模板需要 {half:.1f} px"
+                    f"模板中心落在框的{_SIDE_LABELS[side]} {abs(room):.1f} px 之外"
+                    if room < 0 else
+                    f"模板中心距框的{_SIDE_LABELS[side]}边只有 {room:.1f} px"
                 ),
             })
-    return issues
 
+    # 2) The support must be croppable from the reference image.
+    if image_shape is not None:
+        image_h, image_w = int(image_shape[0]), int(image_shape[1])
+        half = float(template_size) / 2.0
+        for side, occupied, limit in (
+            ("left", half - click_col, 0.0),
+            ("right", click_col + half, float(image_w)),
+            ("top", half - click_row, 0.0),
+            ("bottom", click_row + half, float(image_h)),
+        ):
+            over = occupied if side in ("left", "top") else occupied - limit
+            over = max(0.0, over)
+            if over > 1e-9:
+                issues.append({
+                    "side": side,
+                    "available": -over,
+                    "required": 0.0,
+                    "message": (
+                        f"模板会超出参考图的{_SIDE_LABELS[side]}边界 {over:.1f} px"
+                        f"（图 {image_w}×{image_h}）"
+                    ),
+                })
+    return issues
 
 
 class _AnchorStub:
@@ -162,6 +202,10 @@ class MeasureApp:
         self._workflow: Optional[MultiTargetWorkflow] = None
         self._reference_image: Optional[np.ndarray] = None
         self._inspection_image: Optional[np.ndarray] = None
+        #: Control regions in the *patch* frame (the frame the engine matches in).
+        #: The canvas draws the reference-frame equivalent; conversion happens at
+        #: the boundary so the model never stores a reference coordinate.
+        self._control_boxes: List[Dict[str, Any]] = []
         self._current_project_path: Optional[str] = None
         self._current_project_dir: Optional[str] = None
         # True while a project is being restored.  Restoring repaints the ROI and
@@ -317,6 +361,9 @@ class MeasureApp:
         self.tool_panel.on_browse_obb_model = self._browse_obb_model
         self.tool_panel.on_obb_settings_changed = self._on_obb_settings_changed
         self.tool_panel.on_tool_visibility_changed = self._on_tool_visibility_changed
+        self.tool_panel.on_control_box_edit = self._on_control_box_edit
+        self.tool_panel.on_control_box_delete = self._on_control_box_delete
+        self.tool_panel.on_control_box_clear = self._on_control_box_clear
         self.tool_panel.on_debug_save_changed = self._on_debug_save_changed
 
         # Right side: vertical paned window
@@ -342,7 +389,12 @@ class MeasureApp:
         self._ref_canvas.pack(fill=tk.BOTH, expand=True)
         self._ref_canvas.on_roi_changed = self._on_roi_changed
         self._ref_canvas.on_roi_confirmed = self._on_roi_confirmed
-        self._ref_canvas.on_control_points_confirmed = self._on_control_points_confirmed
+        # Control *points* (the calibration dialog's corner picking) and control
+        # *regions* (multi-point alignment) are different features; wiring only
+        # the region callbacks here keeps the two from overwriting each other.
+        self._ref_canvas.on_control_boxes_changed = self._on_control_boxes_changed
+        self._ref_canvas.on_control_boxes_confirmed = self._on_control_boxes_confirmed
+        self._ref_canvas.on_control_box_selected = self._on_control_box_selected
 
         # Inspection image tab
         self._insp_frame = ttk.Frame(self._notebook)
@@ -904,10 +956,9 @@ class MeasureApp:
             "alignment_mode": self.tool_panel.get_alignment_mode(),
         }
         if state["alignment_mode"] == "multi_point":
-            state["control_points"] = [
-                {"row": r, "col": c}
-                for r, c in self._ref_canvas.get_control_points()
-            ]
+            # Regions in the patch frame, same as the model: project.json must not
+            # become a second, differently-scaled copy of the geometry.
+            state["control_boxes"] = self._boxes_for_panel()
         return state
 
     # ------------------------------------------------------------------
@@ -996,35 +1047,242 @@ class MeasureApp:
         if self._restoring_project:
             return
         if self.tool_panel.get_alignment_mode() == "multi_point":
-            # Switch to control-point mode; user places points, then
-            # double-clicking again calls _on_control_points_confirmed
-            self._ref_canvas.set_mode(CanvasMode.DRAW_CONTROL_POINTS)
+            # The box is locked; the next step is drawing control regions on top
+            # of it.  ``confirm_roi`` leaves the mode alone now, so this sticks.
             self._ref_canvas.set_roi(
                 (center_row, center_col), (height, width), angle_deg
             )
+            self._ref_canvas.set_mode(CanvasMode.DRAW_CONTROL_BOXES)
+            self._status_text.set(
+                "对齐模式: 多点仿射 — 在参考图上拖框放置控制框（≥3 个），双击空白处完成")
         else:
             self._create_template_from_roi(center_row, center_col,
                                            height, width, angle_deg)
 
-    def _on_control_points_confirmed(self, points):
-        """Called when user confirms control points (double-click in
-        DRAW_CONTROL_POINTS mode)."""
-        if len(points) < 3:
-            messagebox.showwarning("提示", "至少需要 3 个控制点")
-            return
+    # ------------------------------------------------------------------
+    # Control regions (multi-point alignment)
+    # ------------------------------------------------------------------
+
+    def _on_control_boxes_changed(self, boxes):
+        """Adopt the canvas's regions (reference frame) and refresh the panel.
+
+        The canvas is authoritative while drawing and speaks the frame it draws
+        (the reference image).  The panel and the model speak the patch frame, so
+        the conversion lives here rather than in three widgets.
+        """
+        self._control_boxes = [dict(box) for box in boxes]
+        self.tool_panel.set_control_boxes(self._boxes_for_panel())
+
+    def _boxes_for_panel(self) -> List[Dict[str, Any]]:
+        """Reference-frame regions converted to patch coordinates for display."""
+        geometry = self._taught_geometry()
+        if geometry is None:
+            return [dict(box) for box in self._control_boxes]
+        converted = []
+        for box in self._control_boxes:
+            row, col, angle = reference_box_to_patch(
+                (box["center_row"], box["center_col"], box["height"],
+                 box["width"], box.get("angle_deg", 0.0)),
+                center=geometry[0], size=geometry[1], angle_deg=geometry[2],
+            )
+            item = dict(box)
+            item.update(center_row=row, center_col=col, angle_deg=angle)
+            converted.append(item)
+        return converted
+
+    def _on_control_boxes_confirmed(self, boxes):
+        """User finished drawing regions (double-click on empty canvas)."""
         roi = self._ref_canvas.roi_center
         if roi is None:
-            messagebox.showwarning("提示", "请先绘制 ROI 框")
+            messagebox.showwarning("提示", "请先绘制 ROI 旋转框")
+            return
+        if len(boxes) < 3:
+            messagebox.showwarning(
+                "提示",
+                f"多点对齐至少需要 3 个控制框，当前 {len(boxes)} 个。\n"
+                f"请继续在参考图上拖框。",
+            )
             return
         self._create_template_from_roi(
             roi[0], roi[1],
-            self._ref_canvas.roi_size[0],
-            self._ref_canvas.roi_size[1],
+            self._ref_canvas.roi_size[0], self._ref_canvas.roi_size[1],
             self._ref_canvas.roi_angle,
-            control_points=[
-                (r, c) for r, c in points
-            ],
+            control_boxes=[dict(box) for box in boxes],
         )
+
+    def _taught_geometry(self):
+        """``((row, col), (h, w), angle_deg)`` of the box that defines the patch.
+
+        Taken from the taught alignment when there is one: that stores exactly the
+        triple ``teach_template`` was given, so a conversion based on it cannot
+        disagree with the frame the engine actually built.  Falls back to the
+        canvas while the user is still drawing (before a template exists).
+        """
+        alignment = getattr(self._workflow, "alignment", None) if self._workflow else None
+        if alignment is not None and alignment.box_center is not None:
+            return (alignment.box_center, alignment.box_size,
+                    float(alignment.box_angle_deg))
+        roi = self._ref_canvas.roi_center
+        if roi is None:
+            return None
+        return ((roi[0], roi[1]), self._ref_canvas.roi_size,
+                float(self._ref_canvas.roi_angle))
+
+    def _on_control_box_edit(self, index: int):
+        """Open the parameter dialog for one region.
+
+        The dialog shows **patch** coordinates: that is the frame the engine
+        matches in, so an operator who types 40,45 gets 40,45 in the model instead
+        of a reference-image coordinate that only looks similar on an unrotated
+        box.
+        """
+        if not (0 <= index < len(self._control_boxes)):
+            return
+        from measure_gui.dialogs import ControlBoxDialog
+
+        geometry = self._taught_geometry()
+        params = dict(self._control_boxes[index])
+        if geometry is not None:
+            row, col, angle = reference_box_to_patch(
+                (params["center_row"], params["center_col"],
+                 params["height"], params["width"], params.get("angle_deg", 0.0)),
+                center=geometry[0], size=geometry[1], angle_deg=geometry[2],
+            )
+            params.update(center_row=row, center_col=col, angle_deg=angle)
+
+        result = ControlBoxDialog.ask(self.root, params)
+        if result is None:
+            return
+
+        patch_box = self._control_box_from_patch(index, result)
+        if geometry is not None:
+            row, col, angle = patch_box_to_reference(
+                (patch_box["center_row"], patch_box["center_col"],
+                 patch_box["height"], patch_box["width"], patch_box["angle_deg"]),
+                center=geometry[0], size=geometry[1], angle_deg=geometry[2],
+            )
+            patch_box.update(center_row=row, center_col=col, angle_deg=angle)
+        # Push through the canvas so its copy, the app list and the panel all
+        # follow the same notification path instead of being patched by hand.
+        boxes = [dict(box) for box in self._control_boxes]
+        boxes[index] = patch_box
+        self._ref_canvas.set_control_boxes(boxes)
+
+    def _on_control_box_mask(self, index: int):
+        """Paint the inclusion mask of one control region on its own crop.
+
+        The edit is applied to the **strategy's** control point, which is the one
+        the matcher uses and whose geometry is already in patch coordinates; the
+        mask is then mirrored into the UI list in its encoded payload form, the
+        same bytes the model writes.
+        """
+        from measure.alignment import decode_region_mask, encode_region_mask
+
+        strategy = getattr(self._workflow, "alignment", None) if self._workflow else None
+        patch = getattr(strategy, "template_image", None)
+        if strategy is None or patch is None:
+            messagebox.showwarning("提示", "请先创建模板，再编辑控制框遮罩")
+            return
+        points = list(getattr(strategy, "control_points", []))
+        if not (0 <= index < len(points)):
+            messagebox.showwarning("提示", "控制框与模型不同步，请重新创建模板")
+            return
+        cp = points[index]
+
+        try:
+            crop, _ = crop_and_straighten(
+                patch, (cp.center_row, cp.center_col),
+                (cp.height, cp.width), -float(cp.angle_deg),
+            )
+        except Exception as exc:  # noqa: BLE001 - reported to the operator
+            messagebox.showerror("无法裁剪控制框", f"{type(exc).__name__}: {exc}")
+            return
+
+        from measure_gui.dialogs import RegionMaskDialog
+
+        accepted, mask = RegionMaskDialog.ask(
+            self.root, crop, mask=decode_region_mask(cp.to_dict().get("mask")))
+        if not accepted:
+            return
+
+        previous = cp.mask
+        cp.mask = mask
+        try:
+            cp.build_matcher(patch)
+        except ValueError as exc:
+            cp.mask = previous
+            cp.build_matcher(patch)
+            messagebox.showerror("遮罩无法应用", str(exc))
+            return
+
+        if 0 <= index < len(self._control_boxes):
+            self._control_boxes[index]["mask"] = (
+                encode_region_mask(mask) if mask is not None else None)
+        self.tool_panel.set_control_boxes(self._boxes_for_panel())
+        self._status_text.set(
+            f"控制框 {cp.label} 遮罩已更新"
+            + ("（已清除）" if mask is None else f"（保留 {100.0 * mask.mean():.0f}% 像素）")
+        )
+
+    def _on_control_box_delete(self, index: int):
+        """Delete one region through the canvas (which notifies everyone)."""
+        self._ref_canvas.remove_control_box(index)
+
+    def _on_control_box_clear(self):
+        """Drop every region."""
+        self._control_boxes = []
+        self._ref_canvas.clear_control_boxes()
+        self.tool_panel.set_control_boxes([])
+
+    def _on_control_box_selected(self, index: int):
+        """Canvas reports which region the user grabbed."""
+        self.tool_panel.select_control_box(index)
+
+    def _sync_control_boxes_from_strategy(self, strategy) -> None:
+        """Adopt the strategy's control regions as the UI's list."""
+        self._control_boxes = [
+            self._control_box_to_reference(
+                self._control_box_from_patch(index, cp.to_dict()))
+            for index, cp in enumerate(strategy.control_points)
+        ]
+        self.tool_panel.set_control_boxes(
+            [self._control_box_from_patch(index, cp.to_dict())
+             for index, cp in enumerate(strategy.control_points)])
+        self._ref_canvas.set_control_boxes(self._control_boxes)
+
+    def _control_box_from_patch(self, index: int, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Build the app's region mapping (patch frame) from dialog values."""
+        return {
+            "label": f"cp_{index}",
+            "center_row": float(params["center_row"]),
+            "center_col": float(params["center_col"]),
+            "height": float(params["height"]),
+            "width": float(params["width"]),
+            "angle_deg": float(params["angle_deg"]),
+            "match_score_threshold": float(params["match_score_threshold"]),
+            "angle_range": tuple(params["angle_range"]),
+            "angle_step": float(params["angle_step"]),
+            "search_radius_px": float(params["search_radius_px"]),
+            "use_subpixel": bool(params["use_subpixel"]),
+            "preprocessor_data": dict(params["preprocessor_data"]),
+            # Encoded payload, not an array: the whole mapping has to survive
+            # json.dumps for project.json and the panel.
+            "mask": params.get("mask"),
+        }
+
+    def _control_box_to_reference(self, box: Dict[str, Any]) -> Dict[str, Any]:
+        """Convert a stored (patch-frame) region back to reference coordinates."""
+        geometry = self._taught_geometry()
+        if geometry is None:
+            return dict(box)
+        row, col, angle = patch_box_to_reference(
+            (box["center_row"], box["center_col"], box["height"], box["width"],
+             box.get("angle_deg", 0.0)),
+            center=geometry[0], size=geometry[1], angle_deg=geometry[2],
+        )
+        out = dict(box)
+        out.update(center_row=row, center_col=col, angle_deg=angle)
+        return out
 
     def _on_alignment_mode_changed(self, mode_str: str):
         """React to a new alignment mode: canvas mode, hints, and gating.
@@ -1044,7 +1302,8 @@ class MeasureApp:
             # unnecessary but misleading: the user would draw a box that nothing
             # ever reads.
             if self._ref_canvas.get_mode() in (CanvasMode.DRAW_ROI,
-                                               CanvasMode.DRAW_CONTROL_POINTS):
+                                               CanvasMode.DRAW_CONTROL_POINTS,
+                                               CanvasMode.DRAW_CONTROL_BOXES):
                 self._ref_canvas.clear_control_points()
             # Always end in BROWSE, regardless of the previous mode: a detector
             # reads no ROI, so leaving the canvas armed for drawing invites the
@@ -1055,8 +1314,15 @@ class MeasureApp:
 
         # Template modes need the ROI drawing mode back.
         if mode == "multi_point":
-            self._ref_canvas.set_mode(CanvasMode.DRAW_CONTROL_POINTS)
-            self._status_text.set("对齐模式: 多点仿射 — 点击放置 ≥3 个控制点")
+            if self._ref_canvas.get_mode() == CanvasMode.DRAW_ROI:
+                # Keep whatever box is already drawn: switching modes mid-setup is
+                # common and discarding the ROI would mean redrawing it.
+                pass
+            self._ref_canvas.set_mode(CanvasMode.DRAW_CONTROL_BOXES)
+            self._ref_canvas.set_control_boxes(
+                [self._control_box_to_reference(b) for b in self._control_boxes])
+            self._status_text.set(
+                "对齐模式: 多点仿射 — 在参考图上拖框放置控制框（≥3 个），双击空白处完成")
         else:
             if self._ref_canvas.get_mode() == CanvasMode.DRAW_CONTROL_POINTS:
                 self._ref_canvas.clear_control_points()
@@ -1426,21 +1692,35 @@ class MeasureApp:
             messagebox.showwarning("提示", "请在参考图上绘制旋转框")
             return
 
+        mode = self.tool_panel.get_alignment_mode()
+        if mode == "multi_point" and len(self._control_boxes) < 3:
+            # Refuse instead of quietly building a rigid model: the mode label
+            # would then claim a refinement the model does not contain.
+            messagebox.showwarning(
+                "提示",
+                f"多点对齐需要至少 3 个控制框，当前 {len(self._control_boxes)} 个。\n"
+                f"请在参考图上拖框，或用「控制框 → 编辑」补足。",
+            )
+            return
+
         self._create_template_from_roi(
             roi[0], roi[1],
             self._ref_canvas.roi_size[0],
             self._ref_canvas.roi_size[1],
             self._ref_canvas.roi_angle,
+            control_boxes=(self._control_boxes if mode == "multi_point" else None),
         )
 
     def _create_template_from_roi(self, center_row, center_col, height, width,
-                                   angle_deg, control_points=None):
+                                   angle_deg, control_boxes=None):
         """Create the MultiTargetWorkflow template from ROI parameters.
 
         Args:
-            control_points: Optional list of (row, col) for multi-point
-                            affine alignment.  If given, the alignment
-                            strategy is switched to MultiPointAlignment.
+            control_boxes: Optional list of rectangular control regions, given in
+                **reference-image** coordinates (that is where the user drew them).
+                They are converted to patch coordinates here, because the engine
+                matches them against the straightened template.  Three or more
+                switch the alignment strategy to :class:`MultiPointAlignment`.
         """
         if self._reference_image is None:
             return
@@ -1479,12 +1759,18 @@ class MeasureApp:
             return
 
         use_multi_point = (
-            control_points is not None and len(control_points) >= 3
+            control_boxes is not None and len(control_boxes) >= 3
         )
         if use_multi_point:
             strategy = MultiPointAlignment()
         else:
             strategy = SingleBoxAlignment()
+        # Keep the strategy that was in force so a failed control-region build can
+        # put it back. Replacing it with a *fresh* SingleBoxAlignment (the old
+        # failure path) left the workflow holding a strategy that had never been
+        # taught, so the next save wrote a ``single_box`` model with no template
+        # at all — after the user had explicitly chosen multi-point.
+        previous_strategy = self._workflow._alignment
         self._workflow._alignment = strategy
 
         self._workflow.teach_template(
@@ -1502,22 +1788,65 @@ class MeasureApp:
         )
         self.tool_panel.update_pyramid_factor(max(height, width))
 
-        # For multi-point, register control points with the alignment
+        # For multi-point, register the control regions with the alignment.
+        # The panel's algorithm/metric/verify level stay the *defaults* for a
+        # region so a model does not mix matchers, while every geometry and
+        # scoring field comes from the region itself.
         if use_multi_point and isinstance(strategy, MultiPointAlignment):
-            for i, (r, c) in enumerate(control_points):
-                strategy.add_control_point(
-                    f"cp_{i}", float(r), float(c))
-            strategy.build_all_control_point_templates()
-            # Control points build their own TemplatePoints, so the matcher
-            # settings have to be applied to each of them explicitly.
             settings = self.tool_panel.matching_kwargs()
-            for point in getattr(strategy, "_control_points", []):
-                template_point = getattr(point, "template_point", None)
-                if template_point is None:
-                    continue
-                template_point.algorithm = settings["algorithm"]
-                template_point.metric = settings["metric"]
-                template_point.min_verify_level = settings["min_verify_level"]
+            roi = ((center_row, center_col), (height, width), angle_deg)
+            # Both the per-region construction and the final build can reject a
+            # region (outside the template, no texture, search window too small).
+            # ``add_control_point`` builds eagerly once the template exists, so the
+            # loop has to be inside the same guard as the explicit rebuild.
+            try:
+                for index, box in enumerate(control_boxes):
+                    patch_row, patch_col, patch_angle = reference_box_to_patch(
+                        (float(box["center_row"]), float(box["center_col"]),
+                         float(box["height"]), float(box["width"]),
+                         float(box.get("angle_deg", 0.0))),
+                        center=roi[0], size=roi[1], angle_deg=roi[2],
+                    )
+                    strategy.add_control_point(
+                        f"cp_{index}",
+                        patch_row,
+                        patch_col,
+                        height=float(box["height"]),
+                        width=float(box["width"]),
+                        angle_deg=patch_angle,
+                        preprocessor_data=dict(box.get("preprocessor_data", {"type": "raw"})),
+                        match_score_threshold=float(box.get("match_score_threshold", 0.5)),
+                        angle_range=tuple(box.get("angle_range", (-10.0, 10.0))),
+                        angle_step=float(box.get("angle_step", 1.0)),
+                        search_radius_px=float(box.get("search_radius_px", 0.0)),
+                        use_subpixel=bool(box.get("use_subpixel", True)),
+                        mask=decode_region_mask(box.get("mask")),
+                        algorithm=str(settings["algorithm"]),
+                        metric=str(settings["metric"]),
+                        min_verify_level=int(settings["min_verify_level"]),
+                    )
+                strategy.build_all_control_matchers()
+            except ValueError as exc:
+                # Roll back to the model that was loaded/taught before, and make
+                # the combobox say what the workflow actually holds: a mode label
+                # that disagrees with the model is what makes a later save look
+                # like "the alignment mode was not saved".
+                self._workflow._alignment = previous_strategy
+                self.tool_panel.set_alignment_mode(previous_strategy.mode_name)
+                self.tool_panel.set_alignment_form()
+                self._ref_canvas.set_mode(
+                    CanvasMode.DRAW_CONTROL_BOXES
+                    if previous_strategy.mode_name == "multi_point"
+                    else CanvasMode.DRAW_ROI)
+                self._status_text.set(
+                    f"控制框建立失败，已保留原有的对齐方式: "
+                    f"{self.tool_panel.ALIGNMENT_MODE_LABELS.get(previous_strategy.mode_name, previous_strategy.mode_name)}")
+                messagebox.showerror("控制框无法建立模板", str(exc))
+                return
+            # The strategy is authoritative from here on: its control points hold
+            # the converted patch geometry and the matcher that will run, so the
+            # UI list is rebuilt from it rather than kept as a parallel copy.
+            self._sync_control_boxes_from_strategy(strategy)
 
         # Update template view
         self.template_view.load_template(self._workflow.template_image)
@@ -1956,10 +2285,13 @@ class MeasureApp:
         point = self._current_template_point()
         if point is None:
             return []
+        image_shape = (None if self._reference_image is None
+                       else self._reference_image.shape[:2])
         return template_roi_issues(
             self._get_roi_state(),
             float(point.click_col), float(point.click_row),
             float(point.template_size),
+            image_shape=image_shape,
         )
 
     def _template_fit_warnings(self):
@@ -2018,59 +2350,11 @@ class MeasureApp:
         self._roi_warning_signature = signature
         detail = "\n".join(f"· {issue['message']}" for issue in issues)
         messagebox.showwarning(
-            "旋转框装不下模板",
-            f"{action}前检查到旋转框小于模板支撑：\n{detail}\n\n"
-            "框小于模板时，拉正后的 patch 会比模板小，模板匹配会失败或偏移。"
-            "请把框放大到至少 模板尺寸（推荐每边再留 20–50px）。",
+            "模板位置需要调整",
+            f"{action}前检查到模板与旋转框/参考图不匹配：\n{detail}\n\n"
+            "模板中心必须落在旋转框内，且模板要能完整从参考图裁出——"
+            "超出图像边界时模板会被静默裁小，运行期匹配到的分数和位置都会偏。",
         )
-
-    def _on_control_points_confirmed(self, points: list):
-        """Handle multi-point control point confirmation (double-click)."""
-        if self._reference_image is None:
-            return
-        if len(points) < 3:
-            messagebox.showwarning("提示", "多点仿射需要至少 3 个控制点")
-            return
-
-        alignment = MultiPointAlignment()
-        angle_val = float(self.tool_panel.angle_range_half())
-        alignment.set_parent_search_angle_range(
-            self._symmetric_angle_range(angle_val))
-
-        for i, (row, col) in enumerate(points):
-            alignment.add_control_point(
-                label=f"cp_{i}", ref_row=float(row), ref_col=float(col),
-                template_size=40,
-            )
-
-        if self._workflow is None:
-            self._workflow = MultiTargetWorkflow()
-
-        preprocessor = self._build_display_and_teach_preprocessor()
-
-        alignment.teach(self._reference_image, preprocessor)
-        self._workflow.alignment = alignment
-
-        tmpl_img = alignment.template_image
-        if tmpl_img is not None:
-            self.template_view.load_template(tmpl_img)
-
-        self.tool_panel.clear_tool_list()
-        self.tool_panel.set_template_created(True)
-        self._teaching = True
-        self._ref_canvas.confirm_control_points()
-
-        h, w = tmpl_img.shape if tmpl_img is not None else (0, 0)
-        pp_name = self.tool_panel._preproc_var.get()
-        messagebox.showinfo(
-            "模板创建成功",
-            f"对齐模式: 多点仿射\n控制点: {len(points)} 个\n"
-            f"模板尺寸: {w}×{h} px\n预处理: {pp_name}",
-        )
-        self._status_text.set(
-            f"模板已创建 (多点仿射, {len(points)} 控制点, {w}×{h})"
-        )
-        self._refresh_display_if_enhanced()
 
     def get_alignment_state(self) -> dict:
         """Collect alignment mode and control points for project serialization."""
@@ -2079,11 +2363,9 @@ class MeasureApp:
         # get_alignment_mode() about what the combobox currently means.
         state: dict = {"mode": self.tool_panel.get_alignment_mode()}
         if state["mode"] == "multi_point":
-            points = self._ref_canvas.get_control_points()
-            state["control_points"] = [
-                {"label": f"cp_{i}", "ref_row": r, "ref_col": c}
-                for i, (r, c) in enumerate(points)
-            ]
+            # Patch-frame mappings, identical to what the model stores, so a
+            # project.json round trip cannot shift a region by the taught angle.
+            state["control_boxes"] = self._boxes_for_panel()
         return state
 
     def _on_export_csv(self):

@@ -47,9 +47,18 @@ def cv2_to_pil(image: np.ndarray):
         return Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
 
 
-def cv2_to_tk(image: np.ndarray):
-    """Convert an OpenCV BGR/grayscale image to Tkinter PhotoImage."""
+def cv2_to_tk(image: np.ndarray, master=None):
+    """Convert an OpenCV BGR/grayscale image to a Tkinter PhotoImage.
+
+    Args:
+        image: BGR or grayscale array.
+        master: Widget the image belongs to.  Pass it whenever the caller is not
+            the process's default Tk root: a PhotoImage without an explicit
+            master binds to ``tkinter._default_root``, which may be a destroyed or
+            unrelated interpreter (headless tests create and drop roots), and the
+            failure surfaces far away as ``image "pyimageN" doesn't exist``.
+    """
     from PIL import Image, ImageTk
 
     pil_img = cv2_to_pil(image)
-    return ImageTk.PhotoImage(pil_img)
+    return ImageTk.PhotoImage(pil_img, master=master)

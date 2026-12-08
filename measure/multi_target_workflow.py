@@ -1970,6 +1970,18 @@ class MultiTargetWorkflow:
                 "patch_shape": patch.shape,
                 "M_inv": M_inv,
                 "localization_only": not self._measurement_defs,
+                # Multi-point models can degrade to a rigid crop without failing
+                # (fewer than three control regions matched, or the estimated
+                # transform was rejected).  Reporting it is the difference
+                # between "this frame is fine" and "this frame silently measured
+                # a slightly wrong pose".
+                "alignment_refined": bool(
+                    getattr(align_result, "alignment_refined", False)
+                ),
+                "alignment_fallback_reason": getattr(
+                    align_result, "alignment_fallback_reason", None
+                ),
+                "control_matches": getattr(align_result, "control_matches", None),
             },
         )
 
@@ -2393,6 +2405,13 @@ class MultiTargetWorkflow:
                 min_contrast=max(0.0, float(matching.get("min_contrast", 0.0))),
             )
 
+        # Control regions carry geometry only; their matchers are rebuilt from the
+        # re-derived template.  Skipping this used to leave every region without a
+        # matcher, so a reloaded multi-point model ran -- and silently aligned
+        # rigidly -- forever after.
+        if isinstance(strategy, MultiPointAlignment):
+            strategy.build_all_control_matchers()
+
         # Translate the manifest's dependency references back to label form.
         label_by_id = {obj["object_id"]: obj["label"] for obj in manifest["objects"]}
         defs: List[Dict[str, Any]] = []
@@ -2520,9 +2539,9 @@ class MultiTargetWorkflow:
         tp._pyramid_scale = tp._compute_pyramid_scale()
         wf._alignment._template_point = tp
 
-        # For multi-point alignment, rebuild control point templates
+        # For multi-point alignment, rebuild the control-region matchers
         if alignment_mode == "multi_point" and template_image is not None:
-            wf._alignment.build_all_control_point_templates()
+            wf._alignment.build_all_control_matchers()
 
         # Restore measurement definitions
         wf._measurement_defs = meta.get("measurement_defs", [])

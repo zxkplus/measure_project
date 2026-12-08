@@ -189,3 +189,67 @@ def preprocess_pixels(image: Array, spec: PreprocessingSpec) -> Array:
         return np.array(clahe.apply(gray), dtype=np.float32, copy=True)
     raise contract_error("contract.invalid_parameter",
                          f"unsupported preprocessing spec {type(spec).__name__!r}", "spec")
+
+
+#: Preprocessor types the GUI ``TemplatePoint`` family serialises.  The two
+#: vocabularies are the same names but not the same keys, which is why the
+#: translation lives here instead of at each call site.
+_SPEC_FROM_PREPROCESSOR = ("raw", "canny", "sobel", "clahe", "threshold")
+
+
+def preprocessing_spec_from_dict(data: Any) -> PreprocessingSpec:
+    """Translate a serialised GUI preprocessor into a preprocessing spec.
+
+    ``measure.measure_template`` persists preprocessors as
+    ``{"type": "canny", "t1": ..., "t2": ...}``; the shared pipeline speaks
+    :class:`RawSpec`/:class:`CannySpec`/... instead.  Control-region matching
+    needs the shared vocabulary because it goes through
+    :func:`measure.template_search.search_support`, so the one place that knows
+    both spellings is here.
+
+    Two translations deliberately do **not** preserve the GUI spelling:
+
+    * ``sobel`` becomes a *magnitude* spec.  ``SobelPreprocessor`` always returns
+      ``sqrt(gx**2 + gy**2)``, while :class:`SobelSpec` defaults to the x
+      derivative only; inheriting that default would silently correlate a
+      horizontal-gradient image against a magnitude reference.
+    * ``raw`` becomes a grayscale spec, because a colour-preserving raw cannot
+      enter grayscale correlation (:func:`measure.template_search.prepare_support`
+      rejects it, and matching would otherwise compare 3 channels to 1).
+
+    Args:
+        data: A serialised preprocessor dict, or a spec instance (returned
+            unchanged so callers can pass either spelling).
+
+    Returns:
+        The equivalent preprocessing spec.
+
+    Raises:
+        ComputationContractError: On an unknown or incomplete preprocessor dict.
+    """
+    if isinstance(data, (RawSpec, ThresholdSpec, SobelSpec, CannySpec, ClaheSpec)):
+        return data
+    if not isinstance(data, dict):
+        raise contract_error("contract.invalid_parameter",
+                             "preprocessor data must be a mapping or a spec",
+                             "preprocessing")
+    kind = str(data.get("type", "raw"))
+    if kind == "raw":
+        return RawSpec(channel_mode="gray")
+    if kind == "canny":
+        return CannySpec(threshold1=float(data.get("t1", 50.0)),
+                         threshold2=float(data.get("t2", 150.0)))
+    if kind == "sobel":
+        return SobelSpec(kernel_size=int(data.get("ksize", 3)),
+                         order_x=1, order_y=0, magnitude=True)
+    if kind == "clahe":
+        tile = data.get("tile_grid_size", 8)
+        if isinstance(tile, (list, tuple)):
+            tile = tile[0] if tile else 8
+        return ClaheSpec(clip_limit=float(data.get("clip_limit", 2.0)),
+                         tile_grid_size=int(tile))
+    if kind == "threshold":
+        return ThresholdSpec(threshold=float(data.get("threshold", 128.0)),
+                             mode=str(data.get("mode", "binary")))
+    raise contract_error("contract.invalid_parameter",
+                         f"unknown preprocessor type {kind!r}", "preprocessing.type")

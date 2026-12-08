@@ -206,11 +206,19 @@ class ToolPanel(ttk.Frame):
         self.on_export_csv: Optional[Callable] = None
         self.on_debug_save_changed: Optional[Callable[[bool], None]] = None
         self.on_tool_visibility_changed: Optional[Callable] = None  # (label, visible) -> None
+        # Control regions (multi-point alignment).  The app owns the list; the
+        # panel only renders it and asks for edits, so the two cannot disagree
+        # about which region an index refers to.
+        self.on_control_box_edit: Optional[Callable] = None    # (index) -> None
+        self.on_control_box_delete: Optional[Callable] = None  # (index) -> None
+        self.on_control_box_clear: Optional[Callable] = None
+        self.on_control_box_mask: Optional[Callable] = None     # (index) -> None
 
         # State
         self._template_created: bool = False
         self._tool_visibility: Dict[str, bool] = {}  # label -> bool
         self._debug_save_enabled: bool = False
+        self._control_boxes: List[Dict[str, Any]] = []
 
         self._build_ui()
 
@@ -509,6 +517,49 @@ class ToolPanel(ttk.Frame):
         self._roi_label = ttk.Label(tmpl_frame, text="ROI: (未设置)", foreground="gray")
         self._roi_label.pack(anchor=tk.W, **pad)
 
+        # --- Control regions (multi-point alignment only) ---
+        #
+        # One row per rectangular control template.  The list is the model's
+        # source of truth in the UI: drawing on the canvas appends here, and the
+        # dialog edits the same fields the engine matches with, so nothing can be
+        # shown that is not also persisted.
+        self._control_form = ttk.Frame(tmpl_frame)
+        ttk.Label(self._control_form, text="控制框 (每个 = 一个矩形模板)").pack(
+            anchor=tk.W, **pad)
+        control_columns = ("idx", "center", "size", "angle", "score", "preproc")
+        self._control_tree = ttk.Treeview(
+            self._control_form, columns=control_columns, show="headings", height=5)
+        for column, title, width in (
+            ("idx", "#", 24),
+            ("center", "中心(r,c)", 78),
+            ("size", "尺寸(h×w)", 62),
+            ("angle", "角度", 40),
+            ("score", "阈值", 40),
+            ("preproc", "预处理", 52),
+        ):
+            self._control_tree.heading(column, text=title)
+            self._control_tree.column(column, width=width, anchor=tk.CENTER)
+        self._control_tree.pack(fill=tk.X, **pad)
+        self._control_tree.bind("<Double-1>", self._on_control_tree_double_click)
+
+        control_btn_row = ttk.Frame(self._control_form)
+        control_btn_row.pack(fill=tk.X, **pad)
+        ttk.Button(control_btn_row, text="编辑",
+                   command=self._on_control_edit).pack(side=tk.LEFT, padx=2)
+        ttk.Button(control_btn_row, text="删除",
+                   command=self._on_control_delete).pack(side=tk.LEFT, padx=2)
+        ttk.Button(control_btn_row, text="遮罩",
+                   command=self._on_control_mask).pack(side=tk.LEFT, padx=2)
+        ttk.Button(control_btn_row, text="清空",
+                   command=lambda: self._fire(self.on_control_box_clear)).pack(
+            side=tk.LEFT, padx=2)
+
+        ttk.Label(
+            self._control_form,
+            text="在画布上拖框新增；拖框可移动；右键删除；双击空白处完成。至少 3 个。",
+            foreground="gray", wraplength=210, justify=tk.LEFT,
+        ).pack(anchor=tk.W, **pad)
+
         # Create template button
         self._create_btn = ttk.Button(
             tmpl_frame, text="▶ 创建/更新模板",
@@ -645,6 +696,76 @@ class ToolPanel(ttk.Frame):
     def clear_roi_info(self):
         """Clear ROI info."""
         self._roi_label.config(text="ROI: (未设置)", foreground="gray")
+
+    # -- control regions ------------------------------------------------------
+
+    def set_control_boxes(self, boxes: List[Dict[str, Any]]) -> None:
+        """Render the control-region list.
+
+        Values are formatted for reading; editing goes through the dialog, which
+        receives the underlying mapping so a value the widget cannot display
+        exactly (a 0.5 px centre) is not rounded away by a round trip through the
+        tree.
+        """
+        self._control_boxes = [dict(box) for box in boxes]
+        for item in self._control_tree.get_children():
+            self._control_tree.delete(item)
+        for index, box in enumerate(self._control_boxes):
+            preproc = box.get("preprocessor_data") or {"type": "raw"}
+            preproc_type = preproc.get("type", "raw") if isinstance(preproc, dict) else "raw"
+            self._control_tree.insert("", tk.END, iid=str(index), values=(
+                index,
+                f"{box.get('center_row', 0):.0f},{box.get('center_col', 0):.0f}",
+                f"{box.get('height', 0):.0f}×{box.get('width', 0):.0f}",
+                f"{box.get('angle_deg', 0.0):.0f}°",
+                f"{box.get('match_score_threshold', 0.5):.2f}",
+                preproc_type,
+            ))
+
+    def get_control_boxes(self) -> List[Dict[str, Any]]:
+        """Current control-region mappings, in list order."""
+        return [dict(box) for box in self._control_boxes]
+
+    def selected_control_index(self) -> Optional[int]:
+        """Index of the selected control region, or None."""
+        selection = self._control_tree.selection()
+        if not selection:
+            return None
+        try:
+            return int(selection[0])
+        except ValueError:
+            return None
+
+    def select_control_box(self, index: int) -> None:
+        """Highlight one row (used when the canvas reports a selection)."""
+        item = str(int(index))
+        if self._control_tree.exists(item):
+            self._control_tree.selection_set(item)
+            self._control_tree.focus(item)
+
+    def _on_control_tree_double_click(self, _event) -> None:
+        """Double-clicking a row edits that region."""
+        index = self.selected_control_index()
+        if index is not None:
+            self._fire(self.on_control_box_edit, index)
+
+    def _on_control_edit(self) -> None:
+        index = self.selected_control_index()
+        if index is None:
+            return
+        self._fire(self.on_control_box_edit, index)
+
+    def _on_control_mask(self) -> None:
+        index = self.selected_control_index()
+        if index is None:
+            return
+        self._fire(self.on_control_box_mask, index)
+
+    def _on_control_delete(self) -> None:
+        index = self.selected_control_index()
+        if index is None:
+            return
+        self._fire(self.on_control_box_delete, index)
 
     def set_template_created(self, created: bool):
         """Enable/disable measurement tool controls based on template state."""
@@ -1173,6 +1294,14 @@ class ToolPanel(ttk.Frame):
         # A detector needs no ROI; saying otherwise would invite a pointless step.
         self._roi_label.pack_forget() if is_detector else self._roi_label.pack(
             anchor=tk.W, padx=4, pady=2)
+
+        # Control regions only exist for multi-point alignment.  Hidden (not
+        # disabled) elsewhere: an empty list plus three buttons that cannot act
+        # reads as a broken feature.
+        if mode == "multi_point" and not is_detector:
+            self._control_form.pack(fill=tk.X, before=self._create_btn)
+        else:
+            self._control_form.pack_forget()
 
     # -- detector settings ----------------------------------------------------
 
