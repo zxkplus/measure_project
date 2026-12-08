@@ -99,3 +99,101 @@ class TestCoarseGateDefaults:
         monkeypatch.setenv("MEASURE_TEMPLATE_COARSE_GATE_RATIO", "0")
         off = pt.measure(img)
         assert _measurement(off) == _measurement(guarded)
+        assert guarded['diagnostics'].get('coarse_gate_guarded') is True
+
+
+# =========================================================================
+# Test: the gate prunes only provably hopeless candidates
+# =========================================================================
+
+def _prepared(pixels: np.ndarray):
+    """Build a minimal PreparedSupport around an array of support pixels."""
+    from measure.computation_types import Space, make_mapping
+    from measure.template_search import PreparedSupport
+
+    space = Space("engine", "px")
+    template = np.ascontiguousarray(pixels, dtype=np.float32)
+    return PreparedSupport(
+        pixels=template,
+        valid_mask=np.ones(template.shape[:2], dtype=bool),
+        anchor_support=(template.shape[1] / 2.0, template.shape[0] / 2.0),
+        support_to_reference=make_mapping(
+            np.eye(3, dtype=np.float64), source=space, destination=space,
+            kind="similarity"),
+        reference_space=space,
+        support_space=space,
+        mask=None,
+    )
+
+
+class TestCoarseGateBehaviour:
+    """A ratio of 0.8 must drop the decoy's rescan and keep every match."""
+
+    @staticmethod
+    def _decoy_scene():
+        """A strong target and a mid-score decoy on one flat image.
+
+        The decoy keeps only the left half of the template's columns, so its
+        correlation sits near 0.5: comfortably above the coarse threshold
+        (0.3) and far below the gate floor (0.8 x 0.9 = 0.72).
+        """
+        ref = _reference_image()
+        crop = ref[60:140, 60:140]
+        img = np.full((600, 600), 200, dtype=np.uint8)
+        img[150:230, 150:230] = crop          # target, correlation ~ 1.0
+        decoy = crop.copy()
+        decoy[:, 40:] = 200                    # decoy, correlation ~ 0.5
+        img[350:430, 350:430] = decoy
+        return ref, img, crop
+
+    def test_gate_prunes_hopeless_candidate_and_keeps_the_match(self, monkeypatch):
+        ref, img, crop = self._decoy_scene()
+        # Pin the decoy's actual correlation inside the gate window so a
+        # scene change fails here with a clear message, not downstream.
+        patch = img[350:430, 350:430].astype(np.float32)
+        template = crop.astype(np.float32)
+        t0 = template - template.mean()
+        p0 = patch - patch.mean()
+        decoy_corr = float((t0 * p0).sum()
+                           / np.sqrt((t0 ** 2).sum() * (p0 ** 2).sum()))
+        assert 0.3 < decoy_corr < 0.72, decoy_corr
+
+        pt = TemplatePoint(ref, click_row=100, click_col=100, template_size=80,
+                           rotation_invariant=True, angle_range=(-5.0, 5.0),
+                           angle_step=1.0, match_score_threshold=0.9)
+        monkeypatch.setenv("MEASURE_TEMPLATE_COARSE_GATE_RATIO", "0")
+        off = pt.measure(img)
+        assert off['valid']
+        monkeypatch.setenv("MEASURE_TEMPLATE_COARSE_GATE_RATIO", "0.8")
+        on = pt.measure(img)
+        assert on['diagnostics']['gate_pruned_count'] >= 1
+        assert on['diagnostics']['fine_neighborhoods_available'] \
+            < off['diagnostics']['fine_neighborhoods_available']
+        assert _measurement(on) == _measurement(off)
+
+    def test_gated_search_is_repeatable(self, monkeypatch):
+        ref, img, _ = self._decoy_scene()
+        pt = TemplatePoint(ref, click_row=100, click_col=100, template_size=80,
+                           rotation_invariant=True, angle_range=(-5.0, 5.0),
+                           angle_step=1.0, match_score_threshold=0.9)
+        monkeypatch.setenv("MEASURE_TEMPLATE_COARSE_GATE_RATIO", "0.8")
+        first = pt.measure(img)
+        for _ in range(2):
+            assert _measurement(pt.measure(img)) == _measurement(first)
+
+    def test_gate_guards_refuse_degenerate_supports(self):
+        from measure.template_search import _coarse_gate_applies
+
+        ref = _reference_image()
+        textured = ref[60:140, 60:140]
+        # Small support: the 32x24-incident class, guarded by the side limit.
+        assert not _coarse_gate_applies(_prepared(textured[:24, :24]), 1.0)
+        # Flat support: no texture, its coarse score correlates on noise.
+        assert not _coarse_gate_applies(
+            _prepared(np.full((64, 64), 128, np.uint8)), 1.0)
+        # Deep pyramid: every extra level doubles the drift the gate assumes
+        # away, so less than a halving is not trusted.
+        assert not _coarse_gate_applies(_prepared(textured), 0.4)
+        # A normal textured support at full or half resolution is trusted.
+        assert _coarse_gate_applies(_prepared(textured), 1.0)
+        assert _coarse_gate_applies(_prepared(textured), 0.5)

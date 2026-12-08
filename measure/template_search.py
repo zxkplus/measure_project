@@ -254,6 +254,66 @@ def neighbourhood_score_slack() -> float:
     return DEFAULT_NEIGHBOURHOOD_SCORE_SLACK
 
 
+#: Deployment-wide coarse-fine gate ratio; 0 keeps the gate off.
+DEFAULT_COARSE_GATE_RATIO = 0.0
+
+
+def coarse_gate_ratio() -> float:
+    """Return the deployment-wide coarse-fine gate ratio.
+
+    ``MEASURE_TEMPLATE_COARSE_GATE_RATIO`` overrides the default; values are
+    clamped to ``[0, 1]`` and unparsable ones are treated as unconfigured,
+    the same policy the other readers use.
+
+    Returns:
+        Gate ratio in ``[0, 1]``; ``0`` means "never gate".
+    """
+    configured = os.getenv("MEASURE_TEMPLATE_COARSE_GATE_RATIO", "").strip()
+    if configured:
+        try:
+            value = float(configured)
+        except ValueError:
+            return DEFAULT_COARSE_GATE_RATIO
+        if 0.0 <= value <= 1.0:
+            return value
+    return DEFAULT_COARSE_GATE_RATIO
+
+
+#: Smallest short side a support must have before the coarse-fine gate trusts
+#: its coarse scores. The 32x24 flat-support incident showed a coarse ranking
+#: a whole grid cell away from the truth at that size; the gate would then
+#: discard the true peak's rescan on a score it never reliably had.
+MIN_GATE_SUPPORT_SIDE = 64
+
+
+def _coarse_gate_applies(prepared: PreparedSupport, factor: float) -> bool:
+    """Return whether the coarse-fine gate is trusted for one support.
+
+    Three guards, each aimed at a documented way coarse-to-fine drift blows
+    up and turns "cannot reach the threshold" into a guess:
+
+    * the support keeps at least :data:`MIN_GATE_SUPPORT_SIDE` pixels on its
+      short side (the 32x24-incident class),
+    * the support carries texture -- a flat patch correlates on noise, so its
+      coarse score means nothing,
+    * the coarse level is at most one halving (``factor >= 0.5``): every extra
+      pyramid level doubles the error a full-resolution rescan has to close.
+
+    Args:
+        prepared: The support being searched.
+        factor: Decimation factor of the coarse level in ``(0, 1]``.
+
+    Returns:
+        ``True`` when the gate may prune this support's candidates.
+    """
+    height, width = np.asarray(prepared.pixels).shape[:2]
+    if min(height, width) < MIN_GATE_SUPPORT_SIDE:
+        return False
+    if factor < 0.5 - 1e-12:
+        return False
+    return has_texture(prepared.pixels)
+
+
 #: The polarity policies Halcon's ``Metric`` offers.
 METRIC_VALUES = ("use_polarity", "ignore_global_polarity")
 
@@ -319,6 +379,14 @@ class SearchOptions:
     #: latter is a score magnitude, so it accepts the photographic negative too
     #: and therefore trades some discrimination for that tolerance.
     metric: str = "use_polarity"
+    #: Coarse-fine gate, as a fraction of ``score_threshold``: a coarse
+    #: candidate scoring below ``coarse_gate_ratio * score_threshold`` is not
+    #: rescanned at full resolution, because it cannot reach the caller's own
+    #: acceptance threshold. ``0.0`` (default) disables the gate; ``1.0`` makes
+    #: it exactly the coarse threshold's stricter sibling. Threshold-relative
+    #: and order-independent by construction -- unlike the neighbourhood slack
+    #: bound, it never compares candidates with each other.
+    coarse_gate_ratio: float = 0.0
 
     @property
     def polarity_invariant(self) -> bool:
@@ -365,6 +433,11 @@ class SearchOptions:
         if self.min_contrast < 0.0:
             raise contract_error("contract.invalid_parameter",
                                  "min_contrast must be >= 0", "search.min_contrast")
+        require_finite((self.coarse_gate_ratio,), "search.coarse_gate_ratio")
+        if not (0.0 <= self.coarse_gate_ratio <= 1.0):
+            raise contract_error("contract.invalid_parameter",
+                                 "coarse_gate_ratio must be in [0, 1]",
+                                 "search.coarse_gate_ratio")
         if self.metric not in METRIC_VALUES:
             raise contract_error("contract.invalid_parameter",
                                  f"unknown metric {self.metric!r}", "search.metric")
@@ -392,6 +465,17 @@ class SearchOptions:
         if configured.isdigit() and int(configured) > 0:
             return int(configured)
         return None
+
+    def resolved_coarse_gate_ratio(self) -> float:
+        """Return the effective coarse-fine gate ratio.
+
+        An explicit option above zero wins, so a caller can force the gate on
+        or off per search; ``MEASURE_TEMPLATE_COARSE_GATE_RATIO`` supplies a
+        deployment-wide default otherwise. Zero means the gate never runs.
+        """
+        if self.coarse_gate_ratio > 0.0:
+            return float(self.coarse_gate_ratio)
+        return coarse_gate_ratio()
 
     def angles(self) -> List[float]:
         """Return the requested clockwise angles in radians (inclusive)."""
@@ -1429,6 +1513,28 @@ def _two_stage(gray: Array, prepared: PreparedSupport, options: SearchOptions,
     # pure cost. That is the bounded-correlation argument applied between
     # neighbourhoods rather than inside one correlation.
     available = suppress(coarse.value.matches, options.max_overlap)
+    gate_ratio = options.resolved_coarse_gate_ratio()
+    if gate_ratio > 0.0:
+        if _coarse_gate_applies(prepared, factor):
+            # Threshold-relative and order-independent: a coarse score this far
+            # below the caller's own score_threshold cannot recover at full
+            # resolution for any support the guards admit (the reference model
+            # drifts only 0.0185 between the levels), so its rescan is pure
+            # cost. Unlike the slack bound below, this never compares
+            # candidates with each other, so it cannot re-answer which peak
+            # wins -- it only discards poses that cannot pass the caller's
+            # acceptance test at all.
+            gate_floor = gate_ratio * options.score_threshold
+            before = len(available)
+            available = [match for match in available
+                         if match.score >= gate_floor]
+            diagnostics["gate_pruned_count"] = int(before - len(available))
+            diagnostics["gate_floor"] = float(gate_floor)
+        else:
+            # Say so instead of silently ignoring the configuration: a miss on
+            # a guarded support is a candidate-quality question, not a gate
+            # question, and the distinction matters when triaging it.
+            diagnostics["coarse_gate_guarded"] = True
     fine_limit = options.resolved_fine_candidates()
     neighbourhoods = available[:fine_limit] if fine_limit else available
     diagnostics["fine_neighborhoods_available"] = len(available)
