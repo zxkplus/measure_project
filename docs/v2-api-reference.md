@@ -5226,26 +5226,28 @@ Stateless selection and visibility controls belong to this request only.
 
 ## Error catalogue: template search region contract
 
-This catalogue is hand-maintained because runtime error payloads are not expressible
-in the OpenAPI schema. It describes the region contract from
-`docs/parameter-simplification-20261209.md` §2.5.
+Generated from `measure_api.v2.families.templates`: the codes and detail keys
+come from `REGION_ERROR_DETAIL_KEYS` and the live error payloads, so generation
+fails when the documentation drifts from the implementation. It documents the
+region contract from `docs/parameter-simplification-20261209.md` §2.5.
 
 | Code | HTTP | Details | Meaning |
 |---|---|---|---|
-| `template.region_too_small` | 422 | `template`: `[width, height]` of the support; `region`: `[width, height]` of the requested window; `minimum`: `[width, height]`, equal to `template` | An explicit or derived window is smaller than the support in at least one axis. |
-| `template.region_outside` | 422 | `image`: `[width, height]`; `region`: `[x, y, width, height]`; `maximum`: `[max(0, image_width - x), max(0, image_height - y)]`; `legacy_code`: `"template.search_outside"` | The window leaves the image. `maximum` is the window that still fits at that origin and is clamped to zero: `0` means no room remains in that axis. |
+| `template.region_too_small` | 422 | `template`: `[width, height]` of the support (template); `region`: `[width, height]` of the applied window (the requested region or the derived expect window); `minimum`: `[width, height]`; equal to `template` | An explicit or derived window is smaller than the support in at least one axis. |
+| `template.region_outside` | 422 | `image`: `[width, height]` of the inspection image; `region`: `[x, y, width, height]` of the applied window (always the requested region: a derived window is clamped inside the image); `maximum`: `[max(0, image_width - x), max(0, image_height - y)]`; the window that still fits at that origin (0 = no room); `legacy_code`: the deprecated alias `"template.search_outside"` | The window leaves the image. `maximum` is the window that still fits at that origin and is clamped to zero: `0` means no room remains in that axis. |
+| `template.region_clipped` | 422 | `center`: `{x, y}` centre of the located support, in full image pixels; `region`: `{x, y, width, height}` of the applied window; `half_extent`: the larger of the two projected half-axes of the support's axis-aligned bounding box at the located pose | With `on_clipped` at its default `"reject"`, a located support touches the applied window edge and the result is rejected as untrustworthy. `search.on_clipped="flag"` keeps the HTTP 200 result and reports `diagnostics.search_plan.region_clipped=true`. |
 | `template.search_outside` | — | — | **Deprecated alias** of `template.region_outside`. The service emits only `template.region_outside`; it never sends two codes. Clients that still key on the historical token can discover it as `details.legacy_code` and should migrate to the new code or fall back to that field during the deprecation window. |
-| `template.region_clipped` | 422 | `center`: `{x, y}` of the located support; `region`: `{x, y, width, height}` of the applied window; `half_extent`: number | With `on_clipped` at its default `"reject"`, a located support touches the window edge and the result is rejected as untrustworthy. `search.on_clipped="flag"` keeps the HTTP 200 result and reports `diagnostics.search_plan.region_clipped=true`. |
 
 `half_extent` is the **larger of the two projected half-axes of the support's
 axis-aligned bounding box at the located pose**. At zero rotation it equals
 `max(template_width, template_height) / 2`; under rotation it is larger and more
-conservative than that literal bound. The guard itself compares each axis
-separately, so a rotated support is covered conservatively and a support that is
-fully inside the window is not rejected.
+conservative than that literal bound. The guard compares each axis separately,
+so a rotated support is covered conservatively and a support that is fully
+inside the window is not rejected.
 
-A **full-image window** (no `search.region` and no `search.expect`, or a region
-equal to the whole image) is the legacy path and is never rejected by these size
-checks: when the support is larger than the image the engine answers HTTP 200
-with `valid=false` and `reason="support_exceeds_search_area"`, exactly as before
-the region contract.
+A window equal to the whole image is the unwindowed path: this holds both when
+`search.region` and `search.expect` are omitted and when a region equal to the
+whole image is supplied explicitly (the two are bit-for-bit equivalent, §3.6).
+It is never rejected by these size checks: when the support is larger than the
+image the engine answers HTTP 200 with `valid=false` and
+`reason="support_exceeds_search_area"`, exactly as before the region contract.

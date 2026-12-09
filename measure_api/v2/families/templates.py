@@ -7,7 +7,7 @@ import os
 import threading
 import zipfile
 from collections import OrderedDict
-from typing import Any, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -516,6 +516,16 @@ SUGGESTED_REGION_MARGIN_PX = 60
 #: translate it without breaking.
 REGION_OUTSIDE_LEGACY_CODE = "template.search_outside"
 
+#: Detail keys published by each region-contract error, in payload order.
+#:
+#: The API reference generator derives its error catalogue from this mapping, so
+#: a new detail key cannot ship without the generated documentation noticing it.
+REGION_ERROR_DETAIL_KEYS: Dict[str, Tuple[str, ...]] = {
+    "template.region_too_small": ("template", "region", "minimum"),
+    "template.region_outside": ("image", "region", "maximum", "legacy_code"),
+    "template.region_clipped": ("center", "region", "half_extent"),
+}
+
 
 def _advised_region(center_x: float, center_y: float, margin_px: int,
                     image_width: int, image_height: int,
@@ -958,13 +968,16 @@ def match_template(
     image_height, image_width = image.shape[:2]
     region, region_source = _resolve_region(
         options, image_width, image_height, width, height)
-    if region_source != "full":
-        # A full-image window is the legacy no-parameter path, and the team
-        # contract pins it bit for bit to the pre-region behaviour: a support
-        # larger than the image must still reach the engine, which reports
-        # valid=false / reason="support_exceeds_search_area" with HTTP 200.
-        # Only an explicit or derived window may be rejected for not holding
-        # the support (the outside branch can never fire for the full window).
+    # "Unwindowed" is a property of the applied coordinates, not of where the
+    # window came from. The legacy path (both region and expect omitted) and an
+    # explicit whole-image region are bit-for-bit equivalent (§3.6), so both are
+    # exempt from the size checks and both go to the engine: a support larger
+    # than the image then yields HTTP 200 / valid=false /
+    # reason="support_exceeds_search_area", exactly as before the region
+    # contract. The same predicate drives the clipping guard below.
+    is_full_window = (region.x, region.y, region.width, region.height) == (
+        0, 0, image_width, image_height)
+    if not is_full_window:
         _validate_region(region, image_width, image_height, width, height)
     search = processed[region.y:region.y + region.height, region.x:region.x + region.width]
     if search.ndim != pixels.ndim or (search.ndim == 3 and search.shape[2] != pixels.shape[2]):
@@ -988,11 +1001,10 @@ def match_template(
     # applied window edge may have been cut by the crop, which the engine reports
     # as a plausible-looking but wrong pose. The check runs on the window
     # coordinates, before any result is assembled, so a rejected search cannot
-    # leak a match. A full-image window is the whole pixel domain, not a
-    # server-narrowed crop, so it keeps the historical behaviour (and the
-    # documented equivalence between omitting the region and passing the image).
-    guarded = (region.x, region.y, region.width, region.height) != (
-        0, 0, image_width, image_height)
+    # leak a match. A window equal to the whole image is the whole pixel domain,
+    # not a server-narrowed crop, so it keeps the historical behaviour; the same
+    # coordinate predicate also decides the size-check exemption above.
+    guarded = not is_full_window
     region_clipped = False
     for match in raw_matches:
         matrix = np.array(match.support_to_image.matrix, dtype=np.float64)

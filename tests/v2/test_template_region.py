@@ -163,22 +163,26 @@ def test_expect_margin_is_bounded():
 
 
 def test_full_image_window_with_oversized_support_stays_http_200(client, tmp_path):
-    """No region/expect must keep the legacy engine answer, not a contract error."""
+    """No region/expect and an explicit whole-image region share the legacy answer."""
     _, asset = teach(client, tmp_path)
-    # The 60x20 support cannot fit a 30x20 image; the full-image window is the
-    # legacy path, so the engine (not the new size check) owns the answer.
+    # The 60x20 support cannot fit a 30x20 image; a window equal to the whole
+    # image is the legacy path, so the engine (not the new size check) owns the
+    # answer. §3.6 pins the omitted and explicit-whole-image forms as equivalent.
     cv2.imwrite(str(tmp_path / "tiny.png"), np.zeros((20, 30), np.uint8))
-    response = client.post("/api/v2/template-matches", json={
-        "image": ref("tiny.png"), "template": asset,
-        "search": {"score_threshold": 0.9},
-    })
-    assert response.status_code == 200, response.text
-    result = response.json()["result"]
-    assert result["valid"] is False
-    assert result["reason"] == "support_exceeds_search_area"
-    plan = result["diagnostics"]["search_plan"]
-    assert plan["region_source"] == "full"
-    assert plan["region_applied"] == {"x": 0, "y": 0, "width": 30, "height": 20}
+    whole = {"x": 0, "y": 0, "width": 30, "height": 20}
+    for search, source in (
+            ({"score_threshold": 0.9}, "full"),
+            ({"score_threshold": 0.9, "region": whole}, "request")):
+        response = client.post("/api/v2/template-matches", json={
+            "image": ref("tiny.png"), "template": asset, "search": search,
+        })
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        assert result["valid"] is False
+        assert result["reason"] == "support_exceeds_search_area"
+        plan = result["diagnostics"]["search_plan"]
+        assert plan["region_source"] == source
+        assert plan["region_applied"] == whole
 
 
 # ---------------------------------------------------------------------------
