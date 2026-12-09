@@ -4514,6 +4514,22 @@ Uniform scale for a telecentric or explicitly orthographic setup.
 | `applicability` | [CalibrationApplicability](#schema-calibrationapplicability) | yes | `not declared` | — |
 | `output` | [OutputSpec](#schema-outputspec) or null | no | `not declared` | — |
 
+<a id="schema-searchexpect"></a>
+
+### SearchExpect
+
+Predicted target centre the server derives a search window around.
+
+The prediction is advisory: it is only consulted when the request omits an
+explicit ``region``. The derived window is the template's bounding box grown
+by ``2 * margin_px`` and centred on this point, then clamped into the image.
+
+| Field | Type | Required | Default | Constraints / description |
+|---|---|---|---|---|
+| `x` | number | yes | `not declared` | — |
+| `y` | number | yes | `not declared` | — |
+| `margin_px` | integer | no | `60` | minimum: 0.0; maximum: 2048.0 |
+
 <a id="schema-searchregion"></a>
 
 ### SearchRegion
@@ -5074,6 +5090,8 @@ NCC localization controls, angles clockwise and scales dimensionless.
 | `max_matches` | integer | no | `1` | minimum: 0.0; maximum: 1000.0 |
 | `overlap` | number | no | `0.3` | minimum: 0.0; exclusiveMaximum: 1.0 |
 | `region` | [SearchRegion](#schema-searchregion) or null | no | `not declared` | — |
+| `expect` | [SearchExpect](#schema-searchexpect) or null | no | `not declared` | — |
+| `on_clipped` | `"reject"`, `"flag"` | no | `"reject"` | — |
 | `subpixel` | boolean | no | `true` | — |
 | `angle_min` | number | no | `0` | minimum: -360.0; maximum: 360.0 |
 | `angle_max` | number | no | `0` | minimum: -360.0; maximum: 360.0 |
@@ -5205,3 +5223,29 @@ Stateless selection and visibility controls belong to this request only.
 | `overlays` | array of [OverlayPrimitive](#schema-overlayprimitive) | yes | `not declared` | — |
 | `artifacts` | array of [FileDescriptor](#schema-filedescriptor) | no | `not declared` | — |
 | `manifest` | [FileDescriptor](#schema-filedescriptor) or null | no | `not declared` | — |
+
+## Error catalogue: template search region contract
+
+This catalogue is hand-maintained because runtime error payloads are not expressible
+in the OpenAPI schema. It describes the region contract from
+`docs/parameter-simplification-20261209.md` §2.5.
+
+| Code | HTTP | Details | Meaning |
+|---|---|---|---|
+| `template.region_too_small` | 422 | `template`: `[width, height]` of the support; `region`: `[width, height]` of the requested window; `minimum`: `[width, height]`, equal to `template` | An explicit or derived window is smaller than the support in at least one axis. |
+| `template.region_outside` | 422 | `image`: `[width, height]`; `region`: `[x, y, width, height]`; `maximum`: `[max(0, image_width - x), max(0, image_height - y)]`; `legacy_code`: `"template.search_outside"` | The window leaves the image. `maximum` is the window that still fits at that origin and is clamped to zero: `0` means no room remains in that axis. |
+| `template.search_outside` | — | — | **Deprecated alias** of `template.region_outside`. The service emits only `template.region_outside`; it never sends two codes. Clients that still key on the historical token can discover it as `details.legacy_code` and should migrate to the new code or fall back to that field during the deprecation window. |
+| `template.region_clipped` | 422 | `center`: `{x, y}` of the located support; `region`: `{x, y, width, height}` of the applied window; `half_extent`: number | With `on_clipped` at its default `"reject"`, a located support touches the window edge and the result is rejected as untrustworthy. `search.on_clipped="flag"` keeps the HTTP 200 result and reports `diagnostics.search_plan.region_clipped=true`. |
+
+`half_extent` is the **larger of the two projected half-axes of the support's
+axis-aligned bounding box at the located pose**. At zero rotation it equals
+`max(template_width, template_height) / 2`; under rotation it is larger and more
+conservative than that literal bound. The guard itself compares each axis
+separately, so a rotated support is covered conservatively and a support that is
+fully inside the window is not rejected.
+
+A **full-image window** (no `search.region` and no `search.expect`, or a region
+equal to the whole image) is the legacy path and is never rejected by these size
+checks: when the support is larger than the image the engine answers HTTP 200
+with `valid=false` and `reason="support_exceeds_search_area"`, exactly as before
+the region contract.

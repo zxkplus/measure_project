@@ -9,7 +9,7 @@ stateless FastAPI v2 service, which its own README designates as the
 authoritative contract. The hand-written v1 reference in
 `../api_reference.md` does not describe these routes.
 
-Paths: **70** · Schemas: **246**
+Paths: **70** · Schemas: **247**
 
 ## Endpoints
 
@@ -91,11 +91,11 @@ Paths: **70** · Schemas: **246**
 Every v2 request/response schema is defined by the service itself and
 documented in full in `docs/v2-api-reference.md` plus the raw
 `docs/v2-openapi.json`. Only the route index is rendered here — duplicating
-246 schemas into this skill would bury it and drift from his docs.
+247 schemas into this skill would bury it and drift from his docs.
 
 ## Schema index
 
-246 schemas; see `docs/v2-api-reference.md` for every field.
+247 schemas; see `docs/v2-api-reference.md` for every field.
 
 | Schema | Kind | Properties |
 |---|---|---|
@@ -302,6 +302,7 @@ documented in full in `docs/v2-api-reference.md` plus the raw
 | `ScalarCalibration-Output` | object | 5 |
 | `ScalarParameters` | object | 4 |
 | `ScaleRequest` | object | 9 |
+| `SearchExpect` | object | 3 |
 | `SearchRegion` | object | 4 |
 | `SegmentDistanceRequest` | object | 6 |
 | `SegmentDistanceResult` | object | 13 |
@@ -337,7 +338,7 @@ documented in full in `docs/v2-api-reference.md` plus the raw
 | `TemplatePointLocalizationDiagnostics` | object | 5 |
 | `TemplatePointRequest` | object | 8 |
 | `TemplatePointResult` | object | 8 |
-| `TemplateSearch` | object | 25 |
+| `TemplateSearch` | object | 27 |
 | `ThresholdPreprocessing` | object | 3 |
 | `TwoPointRequest` | object | 6 |
 | `UndistortionRequest` | object | 10 |

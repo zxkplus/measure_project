@@ -21901,6 +21901,33 @@
         ],
         "title": "ScaleRequest"
       },
+      "SearchExpect": {
+        "properties": {
+          "x": {
+            "type": "number",
+            "title": "X"
+          },
+          "y": {
+            "type": "number",
+            "title": "Y"
+          },
+          "margin_px": {
+            "type": "integer",
+            "maximum": 2048.0,
+            "minimum": 0.0,
+            "title": "Margin Px",
+            "default": 60
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "x",
+          "y"
+        ],
+        "title": "SearchExpect",
+        "description": "Predicted target centre the server derives a search window around.\n\nThe prediction is advisory: it is only consulted when the request omits an\nexplicit ``region``. The derived window is the template's bounding box grown\nby ``2 * margin_px`` and centred on this point, then clamped into the image."
+      },
       "SearchRegion": {
         "properties": {
           "x": {
@@ -24156,6 +24183,25 @@
                 "type": "null"
               }
             ]
+          },
+          "expect": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SearchExpect"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "on_clipped": {
+            "type": "string",
+            "enum": [
+              "reject",
+              "flag"
+            ],
+            "title": "On Clipped",
+            "default": "reject"
           },
           "subpixel": {
             "type": "boolean",

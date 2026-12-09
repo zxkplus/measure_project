@@ -387,6 +387,19 @@ class SearchRegion(StrictModel):
     height: int = Field(ge=1)
 
 
+class SearchExpect(StrictModel):
+    """Predicted target centre the server derives a search window around.
+
+    The prediction is advisory: it is only consulted when the request omits an
+    explicit ``region``. The derived window is the template's bounding box grown
+    by ``2 * margin_px`` and centred on this point, then clamped into the image.
+    """
+
+    x: float
+    y: float
+    margin_px: int = Field(default=60, ge=0, le=2048)
+
+
 class TemplateSearch(StrictModel):
     """NCC localization controls, angles clockwise and scales dimensionless."""
 
@@ -394,6 +407,13 @@ class TemplateSearch(StrictModel):
     max_matches: int = Field(default=1, ge=0, le=1000)
     overlap: float = Field(default=0.3, ge=0, lt=1)
     region: Optional[SearchRegion] = None
+    #: Server-derived alternative to ``region``: an expected centre and a margin.
+    #: Explicit ``region`` always wins over this prediction.
+    expect: Optional[SearchExpect] = None
+    #: Guardrail for a located centre that sits within the template's half extent
+    #: of the applied window edge: reject the result (default) or keep it and
+    #: report ``region_clipped`` in the diagnostics.
+    on_clipped: Literal["reject", "flag"] = "reject"
     subpixel: bool = True
     angle_min: float = Field(default=0, ge=-360, le=360)
     angle_max: float = Field(default=0, ge=-360, le=360)
@@ -484,6 +504,168 @@ class TemplateSearch(StrictModel):
                                  or self.coarse_scale_step < self.scale_step):
             raise ValueError("Coarse steps must be at least fine steps")
         return self
+
+
+#: Margin used by the advisory ``suggested_region``: the template's bounding box
+#: plus this many pixels on every side. Matches the documented recommendation so
+#: a client can feed the suggestion straight back as ``expect``.
+SUGGESTED_REGION_MARGIN_PX = 60
+
+#: Historical spelling of ``template.region_outside``. The service emits the new,
+#: self-describing code; this alias lets clients that still key on the old token
+#: translate it without breaking.
+REGION_OUTSIDE_LEGACY_CODE = "template.search_outside"
+
+
+def _advised_region(center_x: float, center_y: float, margin_px: int,
+                    image_width: int, image_height: int,
+                    template_width: int, template_height: int) -> SearchRegion:
+    """Derive a clamped window from a predicted centre and a per-side margin.
+
+    The window is ``template + 2 * margin`` in each axis, capped to the image so
+    that an oversized suggestion still names a real window, then clamped inside
+    the image.
+
+    Args:
+        center_x: Predicted target centre column, in full image pixels.
+        center_y: Predicted target centre row, in full image pixels.
+        margin_px: Free space wanted on each side of the template bounding box.
+        image_width: Inspection image width in pixels.
+        image_height: Inspection image height in pixels.
+        template_width: Support (template) width in pixels.
+        template_height: Support (template) height in pixels.
+
+    Returns:
+        The derived, image-clamped search window.
+    """
+    width = min(image_width, template_width + 2 * margin_px)
+    height = min(image_height, template_height + 2 * margin_px)
+    x = int(min(max(center_x - width / 2.0, 0.0), max(image_width - width, 0)))
+    y = int(min(max(center_y - height / 2.0, 0.0), max(image_height - height, 0)))
+    return SearchRegion(x=x, y=y, width=width, height=height)
+
+
+def _resolve_region(options: TemplateSearch, image_width: int, image_height: int,
+                    template_width: int, template_height: int,
+                    ) -> Tuple[SearchRegion, str]:
+    """Resolve the search window with ``request > expect > full image`` priority.
+
+    Args:
+        options: Request search controls carrying an optional region or expectation.
+        image_width: Inspection image width in pixels.
+        image_height: Inspection image height in pixels.
+        template_width: Support (template) width in pixels.
+        template_height: Support (template) height in pixels.
+
+    Returns:
+        The effective window and its source, ``"request"``, ``"derived"`` or
+        ``"full"``.
+    """
+    if options.region is not None:
+        return options.region, "request"
+    if options.expect is not None:
+        return _advised_region(
+            options.expect.x, options.expect.y, options.expect.margin_px,
+            image_width, image_height, template_width, template_height,
+        ), "derived"
+    return SearchRegion(x=0, y=0, width=image_width, height=image_height), "full"
+
+
+def _validate_region(region: SearchRegion, image_width: int, image_height: int,
+                     template_width: int, template_height: int) -> None:
+    """Reject windows that leave the image or cannot hold the template.
+
+    Args:
+        region: Effective search window, in full image pixels.
+        image_width: Inspection image width in pixels.
+        image_height: Inspection image height in pixels.
+        template_width: Support (template) width in pixels.
+        template_height: Support (template) height in pixels.
+
+    Raises:
+        ServiceError: ``template.region_outside`` with the maximum window that
+            still fits at the requested position, or ``template.region_too_small``
+            with the template size as the minimum.
+    """
+    if region.x + region.width > image_width or region.y + region.height > image_height:
+        raise ServiceError(
+            "template.region_outside", "Search region lies outside image", 422,
+            details={
+                "image": [image_width, image_height],
+                "region": [region.x, region.y, region.width, region.height],
+                # The maximum window that still fits at this origin, clamped to
+                # zero: an origin already beyond the image has no positive room,
+                # and a negative "maximum" would read as a usable window.
+                "maximum": [max(0, image_width - region.x),
+                            max(0, image_height - region.y)],
+                # Compatibility alias: clients written against the old spelling
+                # can still recognize the same condition without guessing. The
+                # service deliberately emits only the new code (no dual codes).
+                "legacy_code": REGION_OUTSIDE_LEGACY_CODE,
+            },
+        )
+    if region.width < template_width or region.height < template_height:
+        raise ServiceError(
+            "template.region_too_small",
+            "Search region is smaller than the template", 422,
+            details={
+                "template": [template_width, template_height],
+                "region": [region.width, region.height],
+                "minimum": [template_width, template_height],
+            },
+        )
+
+
+def _projected_half_extents(matrix: np.ndarray, width: int, height: int,
+                            ) -> Tuple[float, float]:
+    """Return the support's window-axis half extents at one located pose.
+
+    The support is a ``width`` by ``height`` rectangle, so the half extents of its
+    axis-aligned bounding box after the pose transform are exact: a rotated
+    support is covered conservatively without rejecting one that lies fully
+    inside the window. At zero rotation and unit scale these reduce to
+    ``width / 2`` and ``height / 2``.
+
+    Args:
+        matrix: Support-to-window affine transform for the located match.
+        width: Support width in pixels.
+        height: Support height in pixels.
+
+    Returns:
+        ``(half_width, half_height)`` of the transformed support bounding box.
+    """
+    linear = matrix[:2, :2]
+    return (float((abs(linear[0, 0]) * width + abs(linear[0, 1]) * height) / 2.0),
+            float((abs(linear[1, 0]) * width + abs(linear[1, 1]) * height) / 2.0))
+
+
+def _window_clipped(center_x: float, center_y: float, region: SearchRegion,
+                    half_width: float, half_height: float) -> bool:
+    """Report whether a located centre sits too close to the window edge.
+
+    The criterion is deterministic: the projected support bounding box must stay
+    more than 2 px away from every window edge. The half extents come from the
+    located pose, so a rotated support is covered conservatively while a support
+    that is genuinely fully inside the window is not rejected. The published
+    ``half_extent`` is the larger of the two, matching the documented
+    ``max(template width, template height) / 2`` bound at zero rotation.
+
+    Args:
+        center_x: Located template centre column, in full image pixels.
+        center_y: Located template centre row, in full image pixels.
+        region: Applied search window, in full image pixels.
+        half_width: Projected support half width in window pixels.
+        half_height: Projected support half height in window pixels.
+
+    Returns:
+        ``True`` when the support may have been cut by the window.
+    """
+    left = center_x - region.x
+    right = region.width - left
+    top = center_y - region.y
+    bottom = region.height - top
+    return (min(left, right) <= half_width + 2
+            or min(top, bottom) <= half_height + 2)
 
 
 class TemplateMatchRequest(TemplateInspectionRequest):
@@ -651,7 +833,9 @@ def locate_support(pixels: np.ndarray, metadata: TemplateMetadata,
 
 def _engine_diagnostics(found, options: TemplateSearch, *, algorithm: str,
                         factor: float, policy: str, ignored: List[str],
-                        preprocessing: str) -> dict:
+                        preprocessing: str, region: SearchRegion,
+                        region_source: str, region_clipped: bool,
+                        suggested_region: Optional[SearchRegion]) -> dict:
     """Publish the shared orchestration's own account of the search.
 
     The plan is translated, never re-derived: every count and every window here
@@ -666,6 +850,10 @@ def _engine_diagnostics(found, options: TemplateSearch, *, algorithm: str,
         policy: Effective fine-search policy.
         ignored: Request controls the shared orchestration could not honour.
         preprocessing: Preprocessing preset name from the template asset.
+        region: Window that was actually searched, in full image pixels.
+        region_source: ``"request"``, ``"derived"`` or ``"full"``.
+        region_clipped: Guardrail conclusion for this search.
+        suggested_region: Advisory next-frame window, or ``None`` without a match.
 
     Returns:
         The response diagnostics for this match.
@@ -697,6 +885,18 @@ def _engine_diagnostics(found, options: TemplateSearch, *, algorithm: str,
         # budget, and reporting the configuration would hide that.
         "threads": (1 if algorithm == "shape" else int(
             report.get("pose_threads_effective", search_threads()) or 1)),
+        # Region diagnostics describe the window that was really searched, not
+        # the request: a derived window is clamped and the source says why.
+        "region_source": region_source,
+        "region_applied": {
+            "x": region.x, "y": region.y,
+            "width": region.width, "height": region.height,
+        },
+        "region_clipped": bool(region_clipped),
+        "suggested_region": None if suggested_region is None else {
+            "x": suggested_region.x, "y": suggested_region.y,
+            "width": suggested_region.width, "height": suggested_region.height,
+        },
         "ignored_fields": list(ignored),
     }
     diagnostics = {
@@ -754,11 +954,18 @@ def match_template(
     image, image_ref = context.files.read_image(request.image)
     processed = apply_preprocessing(image, metadata.preprocessing)
     options = request.search
-    region = options.region or SearchRegion(
-        x=0, y=0, width=image.shape[1], height=image.shape[0],
-    )
-    if region.x + region.width > image.shape[1] or region.y + region.height > image.shape[0]:
-        raise ServiceError("template.search_outside", "Search region lies outside image")
+    height, width = pixels.shape[:2]
+    image_height, image_width = image.shape[:2]
+    region, region_source = _resolve_region(
+        options, image_width, image_height, width, height)
+    if region_source != "full":
+        # A full-image window is the legacy no-parameter path, and the team
+        # contract pins it bit for bit to the pre-region behaviour: a support
+        # larger than the image must still reach the engine, which reports
+        # valid=false / reason="support_exceeds_search_area" with HTTP 200.
+        # Only an explicit or derived window may be rejected for not holding
+        # the support (the outside branch can never fire for the full window).
+        _validate_region(region, image_width, image_height, width, height)
     search = processed[region.y:region.y + region.height, region.x:region.x + region.width]
     if search.ndim != pixels.ndim or (search.ndim == 3 and search.shape[2] != pixels.shape[2]):
         raise ServiceError("template.channels_mismatch", "Template and image channels must agree")
@@ -776,32 +983,75 @@ def match_template(
                 "pose_threads_requested", "pose_workspace_bytes",
                 "pose_memory_estimate_bytes", "pose_memory_budget_bytes",
             ) if key in found.diagnostics}, retryable=True)
+    raw_matches = [] if found.value is None else list(found.value.matches)
+    # Guardrail: a located support whose projected bounding box reaches the
+    # applied window edge may have been cut by the crop, which the engine reports
+    # as a plausible-looking but wrong pose. The check runs on the window
+    # coordinates, before any result is assembled, so a rejected search cannot
+    # leak a match. A full-image window is the whole pixel domain, not a
+    # server-narrowed crop, so it keeps the historical behaviour (and the
+    # documented equivalence between omitting the region and passing the image).
+    guarded = (region.x, region.y, region.width, region.height) != (
+        0, 0, image_width, image_height)
+    region_clipped = False
+    for match in raw_matches:
+        matrix = np.array(match.support_to_image.matrix, dtype=np.float64)
+        half_width, half_height = _projected_half_extents(matrix, width, height)
+        center = matrix @ [(width - 1) / 2, (height - 1) / 2, 1.0]
+        center_x, center_y = float(center[0]) + region.x, float(center[1]) + region.y
+        if not guarded or not _window_clipped(
+                center_x, center_y, region, half_width, half_height):
+            continue
+        region_clipped = True
+        if options.on_clipped == "reject":
+            raise ServiceError(
+                "template.region_clipped",
+                "Located support touches the search region edge; widen the region "
+                "or set on_clipped='flag' to keep the result",
+                422, details={
+                    "center": {"x": center_x, "y": center_y},
+                    "region": {"x": region.x, "y": region.y,
+                               "width": region.width, "height": region.height},
+                    # The larger projected half extent: the documented bound for
+                    # an axis-aligned support, conservative under rotation.
+                    "half_extent": max(half_width, half_height),
+                },
+            )
+        break
     # The decimation factor is published from the engine's own report rather than
     # recomputed here: two formulas for one quantity is exactly the drift this
     # layer is meant to remove. No decimation means exactly 1.0.
     factor = float(found.diagnostics.get("pyramid_factor", 1.0) or 1.0)
+    matches: List[TemplateMatch] = []
+    for index, match in enumerate(raw_matches):
+        matrix = np.array(match.support_to_image.matrix, dtype=np.float64)
+        matrix[:2, 2] += [region.x, region.y]
+        full = matrix @ np.array(metadata.source_to_support.matrix, dtype=np.float64)
+        anchor = full @ [metadata.anchor.x, metadata.anchor.y, 1.0]
+        center = matrix @ [(width - 1) / 2, (height - 1) / 2, 1.0]
+        matches.append(TemplateMatch(
+            target_id=str(index),
+            center=Point(x=float(center[0]), y=float(center[1])),
+            anchor=Point(x=float(anchor[0]), y=float(anchor[1])),
+            angle_degrees=float(np.rad2deg(match.angle_rad)),
+            scale=float(match.scale), score=float(match.score),
+            mapping=coordinate_mapping(full, "reference", "inspection"),
+            support_mapping=coordinate_mapping(matrix, "support", "inspection"),
+        ))
+    # A client can reuse the advisory window on the next frame in the same
+    # station: the located centre plus the template bounding box plus a fixed
+    # margin, clamped into the image.
+    suggested_region = None
+    if matches:
+        suggested_region = _advised_region(
+            matches[0].center.x, matches[0].center.y, SUGGESTED_REGION_MARGIN_PX,
+            image_width, image_height, width, height)
     diagnostics = _engine_diagnostics(
         found, options, algorithm=("shape" if options.algorithm == "shape" else "ncc"),
         factor=factor, policy=policy, ignored=ignored,
-        preprocessing=metadata.preprocessing.type)
-    height, width = pixels.shape[:2]
-    matches: List[TemplateMatch] = []
-    if found.value is not None:
-        for index, match in enumerate(found.value.matches):
-            matrix = np.array(match.support_to_image.matrix, dtype=np.float64)
-            matrix[:2, 2] += [region.x, region.y]
-            full = matrix @ np.array(metadata.source_to_support.matrix, dtype=np.float64)
-            anchor = full @ [metadata.anchor.x, metadata.anchor.y, 1.0]
-            center = matrix @ [(width - 1) / 2, (height - 1) / 2, 1.0]
-            matches.append(TemplateMatch(
-                target_id=str(index),
-                center=Point(x=float(center[0]), y=float(center[1])),
-                anchor=Point(x=float(anchor[0]), y=float(anchor[1])),
-                angle_degrees=float(np.rad2deg(match.angle_rad)),
-                scale=float(match.scale), score=float(match.score),
-                mapping=coordinate_mapping(full, "reference", "inspection"),
-                support_mapping=coordinate_mapping(matrix, "support", "inspection"),
-            ))
+        preprocessing=metadata.preprocessing.type, region=region,
+        region_source=region_source, region_clipped=region_clipped,
+        suggested_region=suggested_region)
     return TemplateMatchResult(
         valid=bool(matches), reason=None if matches else (found.reason or "no_match"),
         image=image_ref, template=template, matches=matches, diagnostics=diagnostics)

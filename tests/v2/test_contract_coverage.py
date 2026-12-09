@@ -50,3 +50,17 @@ def test_required_spec_routes_and_all_advertised_calculations_have_openapi(tmp_p
             assert "200" in declared["responses"] and "202" in declared["responses"]
         obsolete = {"/api/v2/modeling-sessions", "/api/v2/measurements", "/api/v2/health"}
         assert not obsolete.intersection(paths)
+
+        # The region contract is part of the advertised schema, not a private
+        # implementation detail: a client must be able to discover both new
+        # TemplateSearch fields from the same discovery document it already reads.
+        schemas = schema["components"]["schemas"]
+        template_search = schemas["TemplateSearch"]["properties"]
+        assert "expect" in template_search
+        assert template_search["on_clipped"]["enum"] == ["reject", "flag"]
+        assert template_search["on_clipped"]["default"] == "reject"
+        search_expect = schemas["SearchExpect"]
+        assert set(search_expect["required"]) == {"x", "y"}
+        assert search_expect["properties"]["margin_px"]["default"] == 60
+        assert search_expect["properties"]["margin_px"]["minimum"] == 0
+        assert search_expect["properties"]["margin_px"]["maximum"] == 2048
