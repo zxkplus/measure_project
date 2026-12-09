@@ -19,7 +19,8 @@ from measure.computation_types import (
 from measure.geometry_mapping import similarity_scale
 from measure.rectify import ResampleOptions, patch_source_corners, warp_mapped
 from measure.template_search import (
-    PreparedSupport, SearchOptions, has_texture, search_support,
+    PreparedSupport, SearchOptions, has_texture, new_variant_cache,
+    search_support,
 )
 from measure_api.v2.errors import ServiceError
 from measure_api.v2.files import ArtifactWriter
@@ -548,6 +549,13 @@ def _engine_support(pixels: np.ndarray, metadata: TemplateMetadata) -> PreparedS
         support_space=Space("support", "px"),
         mask=None,
         origin="pixel_center",
+        # One cache per request: rendered variants are pure functions of the
+        # support, so the coarse scan and every neighbourhood rescan in this
+        # request share them instead of re-rendering. Cross-request reuse would
+        # need model-level state the stateless contract does not carry. The
+        # budget (MEASURE_TEMPLATE_VARIANT_CACHE_BYTES, 0 disables) keeps the
+        # per-request memory bounded.
+        variant_cache=new_variant_cache(),
     )
 
 

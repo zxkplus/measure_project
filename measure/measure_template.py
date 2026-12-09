@@ -905,26 +905,11 @@ class TemplatePoint:
         owned by :func:`measure.template_search.search_support`; this method only
         converts the legacy row/column ROI offset into the returned dictionary.
         """
-        from measure.computation_types import Space, make_mapping
-        from measure.template_search import (
-            PreparedSupport,
-            SearchOptions,
-            search_support,
-        )
+        from measure.computation_types import Space
+        from measure.template_search import SearchOptions, search_support
 
         space = Space("engine", "px")
-        template = np.ascontiguousarray(self.edge_template, dtype=np.float32)
-        prepared = PreparedSupport(
-            pixels=template,
-            valid_mask=np.ones(template.shape[:2], dtype=bool),
-            anchor_support=(self._crop_w / 2.0, self._crop_h / 2.0),
-            support_to_reference=make_mapping(
-                np.eye(3, dtype=np.float64), source=space, destination=space,
-                kind="similarity"),
-            reference_space=space,
-            support_space=space,
-            mask=None,
-        )
+        prepared = self._shared_support()
         options = SearchOptions(
             score_threshold=-1.0,
             max_matches=1,
@@ -987,13 +972,24 @@ class TemplatePoint:
         return self._build_multi_result(matches)
 
     def _shared_support(self):
-        """Build the immutable support view of the current template."""
+        """Build the immutable support view of the current template.
+
+        The support and its variant cache are memoised on the instance: the
+        template pixels never change after teach, so every ``measure()`` call
+        reuses the same prepared support and, through it, the pose variants
+        rendered once and cached across frames. A load path that swaps
+        ``edge_template`` after the fact invalidates the memo through the
+        identity check.
+        """
+        memo = getattr(self, "_support_memo", None)
+        if memo is not None and memo[0] is self.edge_template:
+            return memo[1]
         from measure.computation_types import Space, make_mapping
-        from measure.template_search import PreparedSupport
+        from measure.template_search import PreparedSupport, new_variant_cache
 
         space = Space("engine", "px")
         template = np.ascontiguousarray(self.edge_template, dtype=np.float32)
-        return PreparedSupport(
+        support = PreparedSupport(
             pixels=template,
             valid_mask=np.ones(template.shape[:2], dtype=bool),
             anchor_support=(self._crop_w / 2.0, self._crop_h / 2.0),
@@ -1003,7 +999,10 @@ class TemplatePoint:
             reference_space=space,
             support_space=space,
             mask=None,
+            variant_cache=new_variant_cache(),
         )
+        self._support_memo = (self.edge_template, support)
+        return support
 
     def _shared_matches(self, search_img: np.ndarray, r1: int, c1: int,
                         *, max_matches: int) -> List[Dict[str, Any]]:
