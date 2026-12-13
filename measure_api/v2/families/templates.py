@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import threading
 import zipfile
@@ -944,6 +945,66 @@ def _engine_diagnostics(found, options: TemplateSearch, *, algorithm: str,
     return diagnostics
 
 
+
+#: Process-wide cache of decoded-plus-preprocessed inspection images. The same
+#: capture is scanned by several calls (frame sequences, localization repeats),
+#: and re-running CLAHE on a 12-20 MP frame cost more than the correlation
+#: itself. Keys carry the asset sha256, so a re-captured frame never reuses a
+#: stale entry. Set MEASURE_V2_PREPROCESSED_CACHE_BYTES=0 to disable it.
+_PREPROCESSED_CACHE: "OrderedDict[Tuple[str, str, str, str], np.ndarray]" = OrderedDict()
+_PREPROCESSED_LOCK = threading.Lock()
+_PREPROCESSED_USED = 0
+
+
+def _preprocessed_bytes() -> int:
+    """Return the byte budget of the preprocessed-image cache.
+
+    Returns:
+        Non-negative budget; ``0`` disables caching.
+    """
+    configured = os.getenv("MEASURE_V2_PREPROCESSED_CACHE_BYTES", "").strip()
+    if configured:
+        try:
+            return max(0, int(configured))
+        except ValueError:
+            pass
+    return 512 * 1024 * 1024
+
+
+def _preprocessed_image(image: np.ndarray, image_ref, preprocessing) -> np.ndarray:
+    """Return the preprocessed inspection image, reusing a cached copy when possible.
+
+    Args:
+        image: Decoded source pixels.
+        image_ref: Verified reference carrying the asset identity.
+        preprocessing: Typed preset applied to the image.
+
+    Returns:
+        Processed pixels; the cached array is read-only by convention.
+    """
+    budget = _preprocessed_bytes()
+    if budget <= 0:
+        return apply_preprocessing(image, preprocessing)
+    spec = json.dumps(preprocessing.model_dump(mode="json"), sort_keys=True, default=str)
+    key = (str(image_ref.root), str(image_ref.path), image_ref.sha256 or "", spec)
+    with _PREPROCESSED_LOCK:
+        cached = _PREPROCESSED_CACHE.get(key)
+        if cached is not None:
+            _PREPROCESSED_CACHE.move_to_end(key)
+            return cached
+    processed = np.ascontiguousarray(apply_preprocessing(image, preprocessing))
+    size = int(processed.nbytes)
+    global _PREPROCESSED_USED
+    with _PREPROCESSED_LOCK:
+        if size <= budget:
+            while _PREPROCESSED_USED + size > budget and _PREPROCESSED_CACHE:
+                _, evicted = _PREPROCESSED_CACHE.popitem(last=False)
+                _PREPROCESSED_USED -= int(evicted.nbytes)
+            _PREPROCESSED_CACHE[key] = processed
+            _PREPROCESSED_USED += size
+    return processed
+
+
 def match_template(
     request: TemplateMatchRequest, context: CalculationContext,
 ) -> TemplateMatchResult:
@@ -962,7 +1023,7 @@ def match_template(
     """
     pixels, metadata, template = load_template(request.template, context)
     image, image_ref = context.files.read_image(request.image)
-    processed = apply_preprocessing(image, metadata.preprocessing)
+    processed = _preprocessed_image(image, image_ref, metadata.preprocessing)
     options = request.search
     height, width = pixels.shape[:2]
     image_height, image_width = image.shape[:2]
@@ -980,6 +1041,10 @@ def match_template(
     if not is_full_window:
         _validate_region(region, image_width, image_height, width, height)
     search = processed[region.y:region.y + region.height, region.x:region.x + region.width]
+    if options.algorithm != "shape":
+        # One contiguous float copy for the whole call: the correlation stage used
+        # to repeat this conversion for every variant.
+        search = np.ascontiguousarray(search, dtype=np.float32)
     if search.ndim != pixels.ndim or (search.ndim == 3 and search.shape[2] != pixels.shape[2]):
         raise ServiceError("template.channels_mismatch", "Template and image channels must agree")
     found, policy, ignored = locate_support(
