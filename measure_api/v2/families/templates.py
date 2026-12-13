@@ -710,7 +710,24 @@ class TemplateMatchResult(StrictModel):
     diagnostics: dict = Field(default_factory=dict)
 
 
-def _engine_support(pixels: np.ndarray, metadata: TemplateMetadata) -> PreparedSupport:
+_SHARED_VARIANT_CACHE = None
+
+
+def shared_variant_cache():
+    """Return the process-wide rendered-variant cache, creating it once.
+
+    Returns:
+        A budgeted cache shared by every request in this process, or ``None``
+        when ``MEASURE_TEMPLATE_VARIANT_CACHE_BYTES`` disables it.
+    """
+    global _SHARED_VARIANT_CACHE
+    if _SHARED_VARIANT_CACHE is None:
+        _SHARED_VARIANT_CACHE = new_variant_cache()
+    return _SHARED_VARIANT_CACHE
+
+
+def _engine_support(pixels: np.ndarray, metadata: TemplateMetadata,
+                    identity: str = "") -> PreparedSupport:
     """Express a loaded portable template as the engine's immutable support.
 
     A template asset already holds the processed support pixels and the
@@ -742,13 +759,15 @@ def _engine_support(pixels: np.ndarray, metadata: TemplateMetadata) -> PreparedS
         support_space=Space("support", "px"),
         mask=None,
         origin="pixel_center",
-        # One cache per request: rendered variants are pure functions of the
-        # support, so the coarse scan and every neighbourhood rescan in this
-        # request share them instead of re-rendering. Cross-request reuse would
-        # need model-level state the stateless contract does not carry. The
-        # budget (MEASURE_TEMPLATE_VARIANT_CACHE_BYTES, 0 disables) keeps the
-        # per-request memory bounded.
-        variant_cache=new_variant_cache(),
+        # A process-wide cache keyed by (support identity, pose): rendered
+        # variants are pure functions of the support and the pose, so a frame
+        # sequence of one template reuses them across calls. The budget
+        # (MEASURE_TEMPLATE_VARIANT_CACHE_BYTES, 0 disables) bounds memory.
+        # Shared across calls only when the support carries a stable identity;
+        # callers that build a support without a digest keep the per-request
+        # cache so two different supports of the same shape cannot collide.
+        variant_cache=shared_variant_cache() if identity else new_variant_cache(),
+        identity=identity,
     )
 
 
@@ -802,7 +821,7 @@ def _engine_options(options: TemplateSearch, *, algorithm: str,
 
 def locate_support(pixels: np.ndarray, metadata: TemplateMetadata,
                    search: np.ndarray, options: TemplateSearch, *,
-                   budget_bytes: int = 0):
+                   budget_bytes: int = 0, identity: str = ""):
     """Run the shared search for either matcher and report what it planned.
 
     Args:
@@ -826,7 +845,7 @@ def locate_support(pixels: np.ndarray, metadata: TemplateMetadata,
     radius = (float(max(search.shape)) if policy == "whole"
               else float(options.fine_search_expand_px))
     found = search_support(
-        np.ascontiguousarray(search), _engine_support(pixels, metadata),
+        np.ascontiguousarray(search), _engine_support(pixels, metadata, identity),
         _engine_options(options, algorithm=algorithm, radius_px=radius,
                         budget_bytes=budget_bytes),
         image_space=Space("inspection", "px"))
@@ -1049,7 +1068,8 @@ def match_template(
         raise ServiceError("template.channels_mismatch", "Template and image channels must agree")
     found, policy, ignored = locate_support(
         pixels, metadata, search, options,
-        budget_bytes=int(context.settings.max_worker_memory_bytes))
+        budget_bytes=int(context.settings.max_worker_memory_bytes),
+        identity=str(request.template.sha256 or ""))
     if found.reason == "search.memory_budget":
         # The pose grid cannot fit the worker's memory limit. Fail before any
         # correlation with a retryable 429 instead of letting the resident-memory

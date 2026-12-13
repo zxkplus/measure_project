@@ -515,6 +515,10 @@ class PreparedSupport:
     #: (``TemplatePoint``) supply one via :func:`new_variant_cache`. ``None``
     #: keeps the render-per-evaluation path.
     variant_cache: Optional[_VariantCache] = None
+    #: Stable identity of the support pixels (the template asset digest). The
+    #: variant cache is keyed by it, so a shared cache never hands one
+    #: template's rendered pose to another template of the same size.
+    identity: str = ""
 
 
 @dataclass(frozen=True)
@@ -794,7 +798,7 @@ def _variant_for_correlation(support_array: Array, prepared: PreparedSupport,
         :func:`correlate`; every entry is read-only by contract.
     """
     cache = None if options.inplace_variants else prepared.variant_cache
-    key = (float(angle), float(scale), prepared.origin,
+    key = (prepared.identity, float(angle), float(scale), prepared.origin,
            prepared.mask is not None, tuple(support_array.shape))
     if cache is not None:
         cached = cache.get(key)
